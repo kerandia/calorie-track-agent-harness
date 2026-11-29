@@ -167,6 +167,108 @@ test("inline replies, native voice bubbles, and octet-stream filenames keep thei
   assert.equal(payloadSidecar.delivery?.item, null);
 });
 
+test("a Google Maps link keeps the URL and drops the preview image that arrives with it", async () => {
+  const share = {
+    type: "group",
+    items: [
+      { id: "p:0/m1", content: { type: "text", text: "https://maps.app.goo.gl/abcXYZ\uFFFC" } },
+      {
+        id: "p:1/m1",
+        content: {
+          type: "attachment",
+          id: "GUID-MAP",
+          name: "4F2A9C1E-1111-4222-8333-555566667777.jpg",
+          mimeType: "image/jpeg",
+          size: 52_000,
+        },
+      },
+    ],
+  };
+  const r = await parseImessageWebhook(signed(delivery(share)));
+  assert.ok(r.ok && r.delivery?.item);
+  assert.equal(r.delivery.item.text, "https://maps.app.goo.gl/abcXYZ");
+  assert.equal(r.delivery.item.photos, undefined);
+
+  // A captioned camera shot sent with the same link is a real photo.
+  const withPhoto = {
+    type: "group",
+    items: [
+      { id: "p:0/m1", content: { type: "text", text: "dinner here https://maps.app.goo.gl/abcXYZ" } },
+      {
+        id: "p:1/m1",
+        content: { type: "attachment", id: "GUID-CARD", name: "link.jpg", mimeType: "image/jpeg", size: 40_000 },
+      },
+      {
+        id: "p:2/m1",
+        content: { type: "attachment", id: "GUID-FOOD", name: "IMG_1234.HEIC", mimeType: "image/heic", size: 80_000 },
+      },
+    ],
+  };
+  const kept = await parseImessageWebhook(signed(delivery(withPhoto)));
+  assert.ok(kept.ok && kept.delivery?.item);
+  assert.equal(kept.delivery.item.text, "dinner here https://maps.app.goo.gl/abcXYZ");
+  assert.deepEqual(kept.delivery.item.photos, [{ ref: "GUID-FOOD", mimeType: "image/heic" }]);
+});
+
+test("a Maps card URL on the message is lifted off the preview image", async () => {
+  const card = await parseImessageWebhook(
+    signed(
+      delivery(
+        {
+          type: "attachment",
+          id: "GUID-CARD",
+          name: "map-preview.jpg",
+          mimeType: "image/jpeg",
+          size: 88_000,
+        },
+        {
+          miniApp: { url: "https://maps.app.goo.gl/fromCard" },
+          attachmentMetadata: [{ guid: "GUID-CARD", fileName: "map-preview.jpg", isHidden: true, totalBytes: 88_000 }],
+        },
+      ),
+    ),
+  );
+  assert.ok(card.ok && card.delivery?.item);
+  assert.equal(card.delivery.item.text, "https://maps.app.goo.gl/fromCard");
+  assert.equal(card.delivery.item.photos, undefined);
+
+  const onTheImage = await parseImessageWebhook(
+    signed(
+      delivery({
+        type: "attachment",
+        id: "GUID-URL",
+        name: "preview.jpg",
+        mimeType: "image/jpeg",
+        size: 2_000_000,
+        url: "https://www.google.com/maps/place/Ichiran",
+      }),
+    ),
+  );
+  assert.ok(onTheImage.ok && onTheImage.delivery?.item);
+  assert.equal(onTheImage.delivery.item.text, "https://www.google.com/maps/place/Ichiran");
+  assert.equal(onTheImage.delivery.item.photos, undefined);
+});
+
+test("a captioned photo stays when the link is not the whole message", async () => {
+  const r = await parseImessageWebhook(
+    signed(
+      delivery({
+        type: "group",
+        items: [
+          { id: "p:0/m1", content: { type: "text", text: "this recipe https://example.com/ramen" } },
+          {
+            id: "p:1/m1",
+            content: { type: "attachment", id: "GUID-DISH", name: "dish.jpg", mimeType: "image/jpeg", size: 90_000 },
+          },
+        ],
+      }),
+    ),
+  );
+  assert.ok(r.ok && r.delivery?.item);
+  assert.equal(r.delivery.item.text, "this recipe https://example.com/ramen");
+  assert.deepEqual(r.delivery.item.photos, [{ ref: "GUID-DISH", mimeType: "image/jpeg" }]);
+});
+
 test("attachment downloads retry until CloudKit transfer finishes and reject zero-byte files", async () => {
   const fullBytes = Uint8Array.from([1, 2, 3, 4, 5, 6]);
   let calls = 0;

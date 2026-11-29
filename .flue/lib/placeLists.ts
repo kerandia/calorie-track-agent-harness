@@ -95,7 +95,8 @@ type Fetch = typeof fetch;
 export async function resolveSharedListId(raw: string, fetchImpl: Fetch = fetch): Promise<string> {
   let url: URL;
   try {
-    url = new URL(raw.trim());
+    // iMessage leaves U+FFFC (and zero-width marks) in a link bubble's text.
+    url = new URL(raw.replace(/[\uFFFC\u200B-\u200D\uFEFF]/g, "").trim());
   } catch {
     throw new SharedListError("That isn't a link. Share the list in Google Maps → Share → Copy link.");
   }

@@ -148,6 +148,8 @@ test("only Google hosts are ever fetched while resolving a pasted link", async (
   await assert.rejects(resolveSharedListId("https://maps.app.goo.gl/abc", spy), SharedListError);
   assert.equal(fetched, 1);
   assert.equal(await resolveSharedListId("https://maps.app.goo.gl/abc", fakeGoogle("")), LIST_ID);
+  // iMessage inserts U+FFFC where the link-preview image sat.
+  assert.equal(await resolveSharedListId("\uFFFChttps://maps.app.goo.gl/abc\uFEFF", fakeGoogle("")), LIST_ID);
 });
 
 test("importing the same list again refreshes it in place and keeps resolved place ids", async () => {

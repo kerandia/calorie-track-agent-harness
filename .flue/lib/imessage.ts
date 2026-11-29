@@ -64,6 +64,15 @@ const EXT_MIMES: Record<string, string> = {
   ".oga": "audio/ogg",
 };
 
+/** Apple's rich-link sidecar. The URL stays in the message text. */
+const isPluginPreviewName = (name?: string): boolean =>
+  !!name?.trim().toLowerCase().endsWith(".pluginpayloadattachment");
+
+const isPluginUti = (uti?: string): boolean => !!uti?.toLowerCase().includes("pluginpayload");
+
+/** Object-replacement and zero-width characters Apple leaves inside a link bubble. */
+const INVISIBLE = /[\uFFFC\u200B-\u200D\uFEFF]/g;
+
 /**
  * Normalize an iMessage attachment's MIME type, falling back to its filename
  * extension when macOS `chat.db` reports `application/octet-stream` or empty.
@@ -73,9 +82,9 @@ export function normalizeAttachmentMime(
   mimeType: string | undefined,
   fileName?: string,
 ): string | undefined {
-  const lowerName = fileName?.trim().toLowerCase();
-  if (lowerName?.endsWith(".pluginpayloadattachment")) return undefined;
+  if (isPluginPreviewName(fileName)) return undefined;
 
+  const lowerName = fileName?.trim().toLowerCase();
   const clean = mimeType?.split(";")[0]?.trim().toLowerCase() || undefined;
   if (clean && clean !== "application/octet-stream") {
     return clean === "image/jpg" ? "image/jpeg" : clean;
@@ -90,26 +99,127 @@ export function normalizeAttachmentMime(
   return clean;
 }
 
+const cleanText = (raw: string): string => raw.replace(INVISIBLE, "").trim();
+
+function pushText(into: InboxItem, raw: string | undefined): void {
+  const t = raw ? cleanText(raw) : "";
+  if (!t) return;
+  into.text = into.text ? `${into.text}\n${t}` : t;
+}
+
+/** Append a URL once. A maps link often also sits on the preview image or the app card. */
+function pushUrl(into: InboxItem, raw: string | undefined): void {
+  const t = raw ? cleanText(raw) : "";
+  if (!/^https?:\/\//i.test(t)) return;
+  if (into.text?.includes(t)) return;
+  pushText(into, t);
+}
+
+/**
+ * Facts about an image we kept, so a link-preview card can be dropped after
+ * the URL that rode with it has been collected. Camera shots stay.
+ */
+type PhotoFact = {
+  name?: string;
+  mimeType: string;
+  size?: number;
+  /** Hidden sidecar, plugin payload, or the image object itself carried the URL. */
+  forcePreview: boolean;
+};
+
+/** Under this, a non-camera JPEG next to a Maps link is the preview card, not a photo. */
+const PREVIEW_IMAGE_BYTES = 400_000;
+
+/** Fresh each call: a shared /g regexp keeps lastIndex across searches. */
+const urlPattern = (): RegExp => /https?:\/\/[^\s<>"']+/gi;
+
+function isCameraPhoto(fact: PhotoFact): boolean {
+  const name = fact.name?.trim() ?? "";
+  if (/^IMG_\d+/i.test(name) || /^screenshot\b/i.test(name)) return true;
+  if (fact.mimeType === "image/heic" || fact.mimeType === "image/heif") return true;
+  return /\.(?:heic|heif)$/i.test(name);
+}
+
+function isGoogleMapsUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw.replace(/[.,;:!?)\]]+$/, ""));
+  } catch {
+    return false;
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  if (host === "maps.app.goo.gl" || host === "maps.google.com" || host.startsWith("maps.google.")) return true;
+  return /^google\./.test(host) && url.pathname.startsWith("/maps");
+}
+
+function containsMapsUrl(text: string): boolean {
+  for (const match of text.matchAll(urlPattern())) {
+    if (isGoogleMapsUrl(match[0])) return true;
+  }
+  return false;
+}
+
+/** The bubble is one or more links and nothing the user typed beside them. */
+function isLinkOnly(text: string): boolean {
+  const rest = text.replace(urlPattern(), "").replace(/\s+/g, "");
+  return rest.length === 0 && /https?:\/\//i.test(text);
+}
+
+/**
+ * The image is the card Messages draws for a link, not a photo the user sent.
+ * A camera shot sent with a link stays. A Maps link's preview JPEG does not,
+ * including when the URL lived on the card (`miniApp.url`) rather than in the text.
+ */
+function isPreviewPhoto(fact: PhotoFact, text: string | undefined): boolean {
+  if (fact.forcePreview) return true;
+  if (!text || isCameraPhoto(fact)) return false;
+  if (isLinkOnly(text)) return true;
+  return (
+    containsMapsUrl(text) &&
+    typeof fact.size === "number" &&
+    fact.size < PREVIEW_IMAGE_BYTES
+  );
+}
+
+function photoFact(content: Slim, mimeType: string): PhotoFact {
+  const name = str(content.name);
+  return {
+    name,
+    mimeType,
+    size: typeof content.size === "number" ? content.size : undefined,
+    forcePreview:
+      content.isHidden === true ||
+      content.is_hidden === true ||
+      isPluginUti(str(content.uti)) ||
+      isPluginPreviewName(name) ||
+      /^https?:\/\//i.test(cleanText(str(content.url) ?? "")),
+  };
+}
+
 /** Fold one content arm into the item being built. */
-function addContent(content: Slim, into: InboxItem): void {
+function addContent(content: Slim, into: InboxItem, photos: Map<string, PhotoFact>): void {
   switch (content.type) {
     case "text": {
-      const t = str(content.text)?.trim();
-      if (t) into.text = into.text ? `${into.text}\n${t}` : t;
+      pushText(into, str(content.text));
       return;
     }
-    case "richlink": {
-      const url = str(content.url);
-      if (url) into.text = into.text ? `${into.text}\n${url}` : url;
+    case "richlink":
+    case "app": {
+      // `app` is an iMessage card (a Google Maps share). Its url is a string
+      // on the wire when the worker inlined it; otherwise miniApp.url covers it.
+      pushUrl(into, str(content.url));
       return;
     }
     case "attachment": {
+      pushUrl(into, str(content.url));
       const ref = str(content.id);
       const mimeType = normalizeAttachmentMime(str(content.mimeType), str(content.name));
       if (!ref || !mimeType) return;
       const media: MediaRef = { ref, mimeType };
-      if (mimeType.startsWith("image/")) (into.photos ??= []).push(media);
-      else if (mimeType.startsWith("audio/") && !into.voice) into.voice = media;
+      if (mimeType.startsWith("image/")) {
+        (into.photos ??= []).push(media);
+        photos.set(ref, photoFact(content, mimeType));
+      } else if (mimeType.startsWith("audio/") && !into.voice) into.voice = media;
       return;
     }
     case "voice": {
@@ -122,15 +232,15 @@ function addContent(content: Slim, into: InboxItem): void {
     }
     case "reply": {
       const inner = content.content;
-      if (inner && typeof inner === "object") addContent(inner as Slim, into);
+      if (inner && typeof inner === "object") addContent(inner as Slim, into, photos);
       return;
     }
     case "group": {
-      // An album: several attachments sent as one message.
+      // An album, or a link bubble split into the URL plus its preview image.
       const items = Array.isArray(content.items) ? (content.items as Slim[]) : [];
       for (const it of items) {
         const inner = it.content;
-        if (inner && typeof inner === "object") addContent(inner as Slim, into);
+        if (inner && typeof inner === "object") addContent(inner as Slim, into, photos);
       }
       return;
     }
@@ -138,6 +248,40 @@ function addContent(content: Slim, into: InboxItem): void {
       // reaction (tapback), contact, poll… — nothing for the agent yet.
       return;
   }
+}
+
+/**
+ * A Google Maps share often puts the URL on the card (`miniApp`) and the map
+ * thumbnail in a separate image. Hidden attachments are the same preview.
+ */
+function absorbExtraLinks(message: Slim, into: InboxItem, photos: Map<string, PhotoFact>): void {
+  const mini = message.miniApp;
+  if (mini && typeof mini === "object") pushUrl(into, str((mini as Slim).url));
+
+  const meta = message.attachmentMetadata;
+  if (!Array.isArray(meta)) return;
+  for (const raw of meta) {
+    if (!raw || typeof raw !== "object") continue;
+    const rec = raw as Slim;
+    const guid = str(rec.guid);
+    const fact = guid ? photos.get(guid) : undefined;
+    if (!fact) continue;
+    if (rec.isHidden === true || isPluginPreviewName(str(rec.fileName)) || isPluginUti(str(rec.uti))) {
+      fact.forcePreview = true;
+    }
+    if (!fact.name) fact.name = str(rec.fileName);
+    if (fact.size === undefined && typeof rec.totalBytes === "number") fact.size = rec.totalBytes;
+  }
+}
+
+function dropLinkPreviewPhotos(into: InboxItem, photos: Map<string, PhotoFact>): void {
+  if (!into.photos?.length) return;
+  const kept = into.photos.filter((photo) => {
+    const fact = photos.get(photo.ref);
+    return !fact || !isPreviewPhoto(fact, into.text);
+  });
+  if (kept.length === 0) delete into.photos;
+  else into.photos = kept;
 }
 
 /**
@@ -175,7 +319,10 @@ export async function parseImessageWebhook(input: {
     received_at: Date.now(),
     via: { channel: "imessage", spaceId: space.id, phone },
   };
-  addContent(message.content as Slim, item);
+  const photos = new Map<string, PhotoFact>();
+  addContent(message.content as Slim, item, photos);
+  absorbExtraLinks(message as unknown as Slim, item, photos);
+  dropLinkPreviewPhotos(item, photos);
   const hasContent = Boolean(item.text || item.photos?.length || item.voice);
 
   return {
