@@ -4,15 +4,16 @@ import { aliasKey } from "./identity.js";
 import { deleteMap } from "./maproom.js";
 import { deletePage } from "./pages.js";
 import { listArtifacts } from "./redis.js";
+import { cancelTenantJobs } from "./schedules.js";
 import { deleteTenantVectors } from "./vector.js";
 
 // "Delete everything Sezar keeps about me" (GDPR erasure), started from chat.
 //
 // It runs here, in the agent, because only the agent holds every credential
-// involved: Redis (meals, profile, places, assumptions, photo memory, the
-// conversation), Vector (meal embeddings), Blob (published pages) and
-// MapToAgent (published maps). The dashboard links here instead of doing a
-// partial delete itself.
+// involved: Redis (meals, profile, notes, reminders, places, assumptions,
+// photo memory, the conversation), Vector (meal embeddings), Blob (published
+// pages), MapToAgent (published maps) and QStash (reminder schedules). The
+// dashboard links here instead of doing a partial delete itself.
 //
 // Two steps, decided by code, never by the model: /deletemydata arms it for
 // 10 minutes, and only a standalone "DELETE" from the same user runs it.
@@ -30,8 +31,8 @@ export const isDeleteCommand = (text: string | undefined): boolean =>
   /^\/(deletemydata|forgetme)$/i.test((text ?? "").trim());
 
 export const DELETE_WARNING =
-  "This permanently deletes everything Sezar keeps about you: meals, profile, saved places, what it learned about you, " +
-  "photo memory and our conversation — and takes your published pages and maps offline. It can't be undone.\n\n" +
+  "This permanently deletes everything Sezar keeps about you: meals, profile, saved notes, reminders, saved places, " +
+  "what it learned about you, photo memory and our conversation — and takes your published pages and maps offline. It can't be undone.\n\n" +
   "To go ahead, reply DELETE (in capitals) within 10 minutes. Anything else cancels.";
 
 export async function armDeletion(tenantId: string): Promise<void> {
@@ -81,6 +82,14 @@ export type DeletionReport = { keys: number; pages: number; maps: number; failed
 
 export async function deleteTenantData(tenantId: string): Promise<DeletionReport> {
   const report: DeletionReport = { keys: 0, pages: 0, maps: 0, failed: 0 };
+
+  // Reminders are QStash schedules that live outside Redis. Cancel them before
+  // the key sweep, or a deleted account keeps getting woken up.
+  try {
+    report.failed += await cancelTenantJobs(tenantId);
+  } catch {
+    report.failed++;
+  }
 
   // Published artifacts first: the registry that lists them lives in Redis.
   for (let offset = 0; ; offset += 100) {

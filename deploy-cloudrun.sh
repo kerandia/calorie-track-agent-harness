@@ -16,6 +16,10 @@
 # Weekly metrics digest to the admins (Telegram), once:
 #   ./deploy-cloudrun.sh digest-schedule
 #
+# User reminders are not this schedule. schedule_message creates one QStash
+# schedule (or one delayed message) per reminder, aimed at /internal/job.
+# Nothing polls while nobody has a reminder.
+#
 # iMessage (Photon Spectrum), once: register ${SERVICE_URL}/im/webhook with
 # Photon and save its signing secret into .env, then deploy so the service
 # gets SPECTRUM_WEBHOOK_SECRET:
