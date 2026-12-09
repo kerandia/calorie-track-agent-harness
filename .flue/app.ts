@@ -32,11 +32,19 @@ import {
 import { createLoginToken } from "./lib/loginToken.js";
 import { cleanForSpeech, synthesize } from "./lib/fishAudio.js";
 import { sttAudio, transcribeVoice } from "./lib/stt.js";
-import { FALLBACK_MODEL_ID, MAIN_MODEL_CONTEXT_WINDOW, MAIN_MODEL_ID } from "./lib/models.js";
+import {
+  FALLBACK_MODEL_CONTEXT_WINDOW,
+  FALLBACK_MODEL_ID,
+  MAIN_MODEL_CONTEXT_WINDOW,
+  MAIN_MODEL_ID,
+  VISION_MODEL_CONTEXT_WINDOW,
+  VISION_MODEL_ID,
+} from "./lib/models.js";
 import { noteModelCall } from "./lib/modelHealth.js";
 import { assertTenantId, toAgentMessage } from "./lib/message.js";
 import { recordError, recordTokens, recordToolCall, recordTurn } from "./lib/metrics.js";
 import { adminChatIds, buildDigest } from "./lib/digest.js";
+import { retryPendingCancels, runScheduledJob } from "./lib/schedules.js";
 import {
   formatInboundMessageLog,
   formatOutboundReplyLog,
@@ -128,10 +136,8 @@ observe((event) => {
  *
  * Caveat: a registered prefix WINS over pi-ai's catalog for ALL models under
  * it, so cost telemetry reads 0 and the reasoning flag is off for catalog
- * models (e.g. deepseek) routed this way. Fine while on a free model. When
- * switching back to paid deepseek and you want cost tracking, either remove
- * this registration (deepseek resolves natively) or add it to `models` with
- * accurate metadata.
+ * models routed this way. The chat fallback is listed below with its real
+ * window; add cost metadata on that entry if OpenRouter spend should show up.
  */
 registerProvider("openrouter", {
   api: "openai-completions",
@@ -144,13 +150,9 @@ registerProvider("openrouter", {
       contextWindow: 131072,
       maxTokens: 8000,
     },
-    "deepseek/deepseek-v4-pro": {
-      contextWindow: 1048576,
-      maxTokens: 8000,
-    },
-    // Fallback while Nebius is degraded (lib/modelHealth.ts).
+    // Same chat model, other provider, while Nebius is degraded (lib/modelHealth.ts).
     [FALLBACK_MODEL_ID]: {
-      contextWindow: MAIN_MODEL_CONTEXT_WINDOW,
+      contextWindow: FALLBACK_MODEL_CONTEXT_WINDOW,
       maxTokens: 8000,
     },
   },
@@ -172,12 +174,14 @@ registerProvider("nebius", {
       contextWindow: MAIN_MODEL_CONTEXT_WINDOW,
       maxTokens: 8000,
     },
-    "Qwen/Qwen3-30B-A3B-Instruct-2507": {
-      contextWindow: 262144,
+    // Photos. Not the chat model — vision.ts calls it directly, but Flue
+    // still has to know the id if a turn is ever pointed at it.
+    [VISION_MODEL_ID]: {
+      contextWindow: VISION_MODEL_CONTEXT_WINDOW,
       maxTokens: 8000,
     },
-    "deepseek-ai/DeepSeek-V4-Pro": {
-      contextWindow: 163840,
+    "Qwen/Qwen3-30B-A3B-Instruct-2507": {
+      contextWindow: 262144,
       maxTokens: 8000,
     },
   },
@@ -186,14 +190,15 @@ registerProvider("nebius", {
 // ── Reasoning effort for agent turns ──────────────────────────────────────
 //
 // GLM-5.3-Flash "thinks" before every answer and those hidden tokens are the
-// dominant latency cost of a turn: one map revision produced ~3k reasoning
-// tokens on top of a 1.5k-token tool call (147s wall clock). Nebius honours
-// OpenAI's `reasoning_effort` (measured: "low" → ~1 reasoning token, same
-// tool-call quality), but Flue registers custom models with reasoning:false
-// and pi-ai then never sends the field. There is no hook for it, so the
-// field is added at the HTTP layer, only for chat-completion requests to
-// Nebius that carry `tools` (agent turns — the vision call has none and does
-// better with thinking on). NEBIUS_REASONING_EFFORT=off disables this.
+// dominant latency cost of a turn that uses it: one map revision produced
+// ~3k reasoning tokens on top of a 1.5k-token tool call (147s wall clock).
+// Chat no longer uses it (DeepSeek V4 Pro does), but a tool-bearing request
+// that still names it gets `reasoning_effort`. Nebius honours the field
+// (measured on GLM: "low" → ~1 reasoning token, same tool-call quality).
+// Flue registers custom models with reasoning:false and pi-ai then never
+// sends the field, so it is added at the HTTP layer. Vision calls carry no
+// tools and do better with thinking on, so they are left alone.
+// NEBIUS_REASONING_EFFORT=off disables this.
 {
   const NEBIUS_CHAT = "https://api.tokenfactory.nebius.com/v1/chat/completions";
   const effort = (process.env.NEBIUS_REASONING_EFFORT ?? "low").toLowerCase();
@@ -206,7 +211,7 @@ registerProvider("nebius", {
       if (url === NEBIUS_CHAT && typeof body === "string" && body.includes('"tools"')) {
         try {
           const json = JSON.parse(body) as Record<string, unknown>;
-          if (json.model === MAIN_MODEL_ID && json.reasoning_effort === undefined) {
+          if (json.model === VISION_MODEL_ID && json.reasoning_effort === undefined) {
             json.reasoning_effort = effort;
             return realFetch(input, { ...init, body: JSON.stringify(json) });
           }
@@ -216,7 +221,7 @@ registerProvider("nebius", {
       }
       return realFetch(input, init);
     }) as typeof fetch;
-    console.log(`[llm] reasoning_effort=${effort} for ${MAIN_MODEL_ID} tool turns`);
+    console.log(`[llm] reasoning_effort=${effort} for ${VISION_MODEL_ID} tool turns`);
   }
 }
 
@@ -512,11 +517,44 @@ app.post("/internal/digest", async (c) => {
   if (c.req.header("x-process-secret") !== env("INTERNAL_API_SECRET")) {
     return c.json({ error: "forbidden" }, 403);
   }
+  const cleared = await retryPendingCancels().catch((err) => {
+    console.warn("[schedules] pending cancel sweep failed:", err instanceof Error ? err.message : err);
+    return 0;
+  });
   const text = await buildDigest();
   const chats = await adminChatIds();
   for (const chatId of chats) await sendMessage(chatId, text);
-  console.log(JSON.stringify({ evt: "digest_sent", admins: chats.length }));
+  console.log(JSON.stringify({ evt: "digest_sent", admins: chats.length, pendingCancelsCleared: cleared }));
   return c.json({ ok: true, admins: chats.length });
+});
+
+// One user reminder. QStash calls this from the schedule (or the delayed
+// message) created when they asked. The body is only ids — the text stays in
+// Redis. A retry while the send is in progress gets 500; a retry after the
+// send succeeded is a no-op (lib/schedules.ts).
+app.post("/internal/job", async (c) => {
+  if (c.req.header("x-process-secret") !== env("INTERNAL_API_SECRET")) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  const body = (await c.req.json().catch(() => null)) as { tenantId?: string; jobId?: string } | null;
+  if (!body?.tenantId || !body.jobId) return c.json({ ok: true, outcome: "gone" });
+  let tenantId: string;
+  try {
+    tenantId = assertTenantId(body.tenantId);
+  } catch {
+    return c.json({ ok: true, outcome: "gone" });
+  }
+  const result = await runScheduledJob(tenantId, body.jobId, async (job) => {
+    if (job.route.channel === "telegram") {
+      const sent = await sendMessage(job.route.chatId, job.message);
+      if (!sent) throw new Error("telegram send failed");
+      return;
+    }
+    await imessageChannel(job.route.spaceId, job.route.phone).sendText(job.message);
+  });
+  if (!result.ok) return c.json({ error: "delivery failed" }, 500);
+  console.log(JSON.stringify({ evt: "scheduled_job", outcome: result.outcome }));
+  return c.json({ ok: true, outcome: result.outcome });
 });
 
 const channelFor = (route: ReplyRoute): Channel =>
@@ -578,7 +616,7 @@ async function drainTenant(
         const typingTimer = setInterval(typing, channel.typingRefreshMs);
         typing();
         try {
-          await handleBatch(channel, tenantId, batch.items);
+          await handleBatch(channel, tenantId, batch.items, batch.route);
         } finally {
           clearInterval(typingTimer);
           await channel.stopTyping?.().catch(() => {});
@@ -742,6 +780,7 @@ async function handleBatch(
   channel: Channel,
   tenantId: string,
   items: InboxItem[],
+  replyRoute?: ReplyRoute,
 ): Promise<void> {
   try {
     // /login-style commands are answered directly; they never need the agent.
@@ -872,6 +911,7 @@ async function handleBatch(
             images,
             voice: wasVoice,
             photosDropped: photosDropped > 0 ? photosDropped : undefined,
+            replyRoute,
           }),
           signal: AbortSignal.timeout(AGENT_TIMEOUT_MS),
           dispatcher: agentTurnDispatcher,
