@@ -44,7 +44,7 @@ import { noteModelCall } from "./lib/modelHealth.js";
 import { assertTenantId, toAgentMessage } from "./lib/message.js";
 import { recordError, recordTokens, recordToolCall, recordTurn } from "./lib/metrics.js";
 import { adminChatIds, buildDigest } from "./lib/digest.js";
-import { rememberReplyRoute, runScheduledJob } from "./lib/schedules.js";
+import { retryPendingCancels, runScheduledJob } from "./lib/schedules.js";
 import {
   formatInboundMessageLog,
   formatOutboundReplyLog,
@@ -517,16 +517,21 @@ app.post("/internal/digest", async (c) => {
   if (c.req.header("x-process-secret") !== env("INTERNAL_API_SECRET")) {
     return c.json({ error: "forbidden" }, 403);
   }
+  const cleared = await retryPendingCancels().catch((err) => {
+    console.warn("[schedules] pending cancel sweep failed:", err instanceof Error ? err.message : err);
+    return 0;
+  });
   const text = await buildDigest();
   const chats = await adminChatIds();
   for (const chatId of chats) await sendMessage(chatId, text);
-  console.log(JSON.stringify({ evt: "digest_sent", admins: chats.length }));
+  console.log(JSON.stringify({ evt: "digest_sent", admins: chats.length, pendingCancelsCleared: cleared }));
   return c.json({ ok: true, admins: chats.length });
 });
 
 // One user reminder. QStash calls this from the schedule (or the delayed
 // message) created when they asked. The body is only ids — the text stays in
-// Redis — and a retry inside a few hours is a no-op (lib/schedules.ts).
+// Redis. A retry while the send is in progress gets 500; a retry after the
+// send succeeded is a no-op (lib/schedules.ts).
 app.post("/internal/job", async (c) => {
   if (c.req.header("x-process-secret") !== env("INTERNAL_API_SECRET")) {
     return c.json({ error: "forbidden" }, 403);
@@ -606,15 +611,12 @@ async function drainTenant(
         }
         const batch = await collectBatch(tenantId, fallback);
         if (batch.items.length === 0) break;
-        await rememberReplyRoute(tenantId, batch.route).catch((err) => {
-          console.warn("[schedules] route save failed:", err);
-        });
         const channel = channelFor(batch.route);
         const typing = () => void channel.sendTyping().catch(() => {});
         const typingTimer = setInterval(typing, channel.typingRefreshMs);
         typing();
         try {
-          await handleBatch(channel, tenantId, batch.items);
+          await handleBatch(channel, tenantId, batch.items, batch.route);
         } finally {
           clearInterval(typingTimer);
           await channel.stopTyping?.().catch(() => {});
@@ -778,6 +780,7 @@ async function handleBatch(
   channel: Channel,
   tenantId: string,
   items: InboxItem[],
+  replyRoute?: ReplyRoute,
 ): Promise<void> {
   try {
     // /login-style commands are answered directly; they never need the agent.
@@ -908,6 +911,7 @@ async function handleBatch(
             images,
             voice: wasVoice,
             photosDropped: photosDropped > 0 ? photosDropped : undefined,
+            replyRoute,
           }),
           signal: AbortSignal.timeout(AGENT_TIMEOUT_MS),
           dispatcher: agentTurnDispatcher,

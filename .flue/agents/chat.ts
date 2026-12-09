@@ -73,6 +73,16 @@ const InputSchema = v.object({
   voice: v.optional(v.boolean()),
   /** Photos in the burst beyond the per-turn cap — not analyzed. */
   photosDropped: v.optional(v.number()),
+  /**
+   * The chat this turn arrived on. Frozen onto any reminder created this
+   * turn, so a Telegram ask is not delivered to a previous iMessage chat.
+   */
+  replyRoute: v.optional(
+    v.union([
+      v.object({ channel: v.literal("telegram"), chatId: v.number() }),
+      v.object({ channel: v.literal("imessage"), spaceId: v.string(), phone: v.string() }),
+    ]),
+  ),
 });
 
 /** Local wall-clock for the user, if we know their timezone. */
@@ -587,7 +597,7 @@ export default async function chat({ init, payload }: FlueContext) {
   const planning = createPlanningCapability();
   const dashboard = createDashboardCapability(input.tenantId);
   const notebook = createNotebookCapability(input.tenantId);
-  const schedules = createSchedulesCapability(input.tenantId, input.channel);
+  const schedules = createSchedulesCapability(input.tenantId, input.replyRoute);
   const approvalReply = await artifacts.handleApproval(input.text);
   if (approvalReply !== undefined) return { reply: approvalReply };
 

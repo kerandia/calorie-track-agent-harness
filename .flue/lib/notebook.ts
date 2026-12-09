@@ -34,6 +34,33 @@ export const MAX_NOTE_TITLE = 80;
 const noteKey = (tenantId: string, path: string): string =>
   `t:${tenantId}:note:${path.replace("/", ":")}`;
 const notesIndex = (tenantId: string): string => `t:${tenantId}:notes`;
+const notesCountKey = (tenantId: string): string => `t:${tenantId}:notes:count`;
+const noteLockKey = (tenantId: string, path: string): string =>
+  `t:${tenantId}:notelock:${path.replace("/", ":")}`;
+
+/** Held only while a create is writing. A crash releases it so the path can be retried. */
+const NOTE_LOCK_TTL_S = 30;
+
+type NoteStore = {
+  get(key: string): Promise<unknown>;
+  set(key: string, value: string | number, opts?: { nx?: boolean; ex?: number }): Promise<unknown>;
+  del(...keys: string[]): Promise<unknown>;
+  incr(key: string): Promise<unknown>;
+  decr(key: string): Promise<unknown>;
+  hgetall<T extends Record<string, unknown>>(key: string): Promise<T | null>;
+  hset(key: string, value: Record<string, string>): Promise<unknown>;
+  zadd(key: string, score: { score: number; member: string }): Promise<unknown>;
+  zrem(key: string, member: string): Promise<unknown>;
+  zcard(key: string): Promise<unknown>;
+};
+
+const asNum = (value: unknown): number => {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+const reserved = (value: unknown): boolean => value === "OK" || value === true;
+
+const store = (): NoteStore => redis() as unknown as NoteStore;
 
 /** `preferences/voice`, `needs/cut`, `memory/family`. No extensions, no `..`. */
 export function normalizeNotePath(raw: string): string | null {
@@ -95,58 +122,106 @@ export async function listNotes(tenantId: string, db: Redis = redis()): Promise<
     .filter((n): n is NoteFile => n !== null);
 }
 
-export async function readNote(tenantId: string, rawPath: string, db: Redis = redis()): Promise<NoteFile | null> {
+export async function readNote(tenantId: string, rawPath: string, db: NoteStore = store()): Promise<NoteFile | null> {
   const path = normalizeNotePath(rawPath);
   if (!path) return null;
   const row = await db.hgetall<Record<string, string>>(noteKey(tenantId, path));
   return toNote(path, row);
 }
 
+const hasBody = (row: Record<string, string> | null): boolean => !!row && Object.keys(row).length > 0 && !!row.body;
+
+async function reserveNote(db: NoteStore, tenantId: string): Promise<boolean> {
+  const countKey = notesCountKey(tenantId);
+  if ((await db.get(countKey)) == null) {
+    await db.set(countKey, String(asNum(await db.zcard(notesIndex(tenantId)))), { nx: true });
+  }
+  const n = asNum(await db.incr(countKey));
+  if (n > MAX_NOTES) {
+    await db.decr(countKey);
+    return false;
+  }
+  return true;
+}
+
+async function releaseNote(db: NoteStore, tenantId: string): Promise<void> {
+  const countKey = notesCountKey(tenantId);
+  if ((await db.get(countKey)) == null) return;
+  const n = asNum(await db.decr(countKey));
+  if (n < 0) await db.set(countKey, "0");
+}
+
 export async function writeNote(
   tenantId: string,
   raw: { path: string; title: string; body: string },
-  db: Redis = redis(),
+  db: NoteStore = store(),
 ): Promise<{ note: NoteFile; created: boolean } | { error: string }> {
   const draft = validateNoteDraft(raw);
   if ("error" in draft) return draft;
   const key = noteKey(tenantId, draft.path);
   const index = notesIndex(tenantId);
-  const existing = await db.hgetall<Record<string, string>>(key);
-  const created = !existing || Object.keys(existing).length === 0;
-  if (created && (await db.zcard(index)) >= MAX_NOTES) {
-    return { error: `The notebook is full (${MAX_NOTES} notes). Forget one before adding another.` };
+  let prior = await db.hgetall<Record<string, string>>(key);
+  const updating = hasBody(prior);
+  const lock = noteLockKey(tenantId, draft.path);
+  let heldLock = false;
+
+  if (!updating) {
+    const got = await db.set(lock, "1", { nx: true, ex: NOTE_LOCK_TTL_S });
+    if (!reserved(got)) {
+      const raced = await db.hgetall<Record<string, string>>(key);
+      if (!hasBody(raced)) return { error: "That note is being saved. Try again in a moment." };
+      // The other writer finished: this becomes an update of the note they created.
+      prior = raced;
+    } else {
+      heldLock = true;
+      if (!(await reserveNote(db, tenantId))) {
+        await db.del(lock);
+        return { error: `The notebook is full (${MAX_NOTES} notes). Forget one before adding another.` };
+      }
+    }
   }
+
   const now = new Date().toISOString();
-  const pipe = db.pipeline();
-  pipe.hset(key, {
-    title: draft.title,
-    body: draft.body,
-    kind: noteKind(draft.path),
-    created_at: existing?.created_at || now,
-    updated_at: now,
-  });
-  pipe.zadd(index, { score: Date.parse(now), member: draft.path });
-  await pipe.exec();
+  const createdAt = prior?.created_at || now;
+  try {
+    await db.hset(key, {
+      title: draft.title,
+      body: draft.body,
+      kind: noteKind(draft.path),
+      created_at: createdAt,
+      updated_at: now,
+    });
+    await db.zadd(index, { score: Date.parse(now), member: draft.path });
+  } catch (err) {
+    if (heldLock) {
+      await db.del(key).catch(() => {});
+      await db.zrem(index, draft.path).catch(() => {});
+      await releaseNote(db, tenantId);
+      await db.del(lock).catch(() => {});
+    }
+    console.warn("[notebook] save failed:", err instanceof Error ? err.message : err);
+    return { error: "Couldn't save that note. Try again in a moment." };
+  }
+  if (heldLock) await db.del(lock);
   return {
-    created,
+    created: heldLock,
     note: {
       path: draft.path,
       kind: noteKind(draft.path),
       title: draft.title,
       body: draft.body,
-      created_at: existing?.created_at || now,
+      created_at: createdAt,
       updated_at: now,
     },
   };
 }
 
-export async function deleteNote(tenantId: string, rawPath: string, db: Redis = redis()): Promise<NoteFile | null> {
+export async function deleteNote(tenantId: string, rawPath: string, db: NoteStore = store()): Promise<NoteFile | null> {
   const note = await readNote(tenantId, rawPath, db);
   if (!note) return null;
-  const pipe = db.pipeline();
-  pipe.del(noteKey(tenantId, note.path));
-  pipe.zrem(notesIndex(tenantId), note.path);
-  await pipe.exec();
+  await db.del(noteKey(tenantId, note.path));
+  await db.zrem(notesIndex(tenantId), note.path);
+  await releaseNote(db, tenantId);
   return note;
 }
 

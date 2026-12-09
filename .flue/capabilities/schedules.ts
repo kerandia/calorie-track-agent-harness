@@ -6,13 +6,13 @@ import {
   createJob,
   listJobs,
   planSchedule,
-  readReplyRoute,
   routeForScheduling,
   schedulesContext,
   type Cadence,
+  type ReplyRoute,
 } from "../lib/schedules.js";
 
-export function createSchedulesCapability(tenantId: string, channel: string | undefined) {
+export function createSchedulesCapability(tenantId: string, inbound: ReplyRoute | undefined) {
   const scheduleMessage: ToolDef = {
     name: "schedule_message",
     description:
@@ -40,7 +40,7 @@ export function createSchedulesCapability(tenantId: string, channel: string | un
         new Date(),
       );
       if ("error" in plan) return plan.error;
-      const route = routeForScheduling(await readReplyRoute(tenantId), tenantId, channel);
+      const route = routeForScheduling(inbound, tenantId);
       if (!route) return "I don't know which chat to send that to yet. Ask again from the chat you want the reminder in.";
       const created = await createJob(tenantId, plan, route);
       if ("error" in created) return created.error;
@@ -67,9 +67,9 @@ export function createSchedulesCapability(tenantId: string, channel: string | un
       id: Type.String({ description: "The reminder id, e.g. 'a1b2c3d4'." }),
     }),
     execute: async (args) => {
-      const job = await cancelJob(tenantId, args.id.trim());
-      if (!job) return `No reminder with id ${args.id}.`;
-      return `Cancelled [${job.id}] ${job.label}.`;
+      const result = await cancelJob(tenantId, String(args.id ?? "").trim());
+      if (!result.ok) return result.error;
+      return `Cancelled [${result.job.id}] ${result.job.label}.`;
     },
   };
 

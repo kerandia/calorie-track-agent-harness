@@ -4,7 +4,7 @@ import { aliasKey } from "./identity.js";
 import { deleteMap } from "./maproom.js";
 import { deletePage } from "./pages.js";
 import { listArtifacts } from "./redis.js";
-import { cancelTenantJobs } from "./schedules.js";
+import { cancelTenantJobs, keysToDelete } from "./schedules.js";
 import { deleteTenantVectors } from "./vector.js";
 
 // "Delete everything Sezar keeps about me" (GDPR erasure), started from chat.
@@ -84,9 +84,14 @@ export async function deleteTenantData(tenantId: string): Promise<DeletionReport
   const report: DeletionReport = { keys: 0, pages: 0, maps: 0, failed: 0 };
 
   // Reminders are QStash schedules that live outside Redis. Cancel them before
-  // the key sweep, or a deleted account keeps getting woken up.
+  // the key sweep, or a deleted account keeps getting woken up. A failed
+  // remote delete is recorded outside the tenant prefix; if the job list
+  // itself can't be read, the reminder keys stay so a retry still has the ids.
+  let schedulesListed = false;
   try {
-    report.failed += await cancelTenantJobs(tenantId);
+    const cancelled = await cancelTenantJobs(tenantId);
+    report.failed += cancelled.failed;
+    schedulesListed = cancelled.listed;
   } catch {
     report.failed++;
   }
@@ -116,7 +121,7 @@ export async function deleteTenantData(tenantId: string): Promise<DeletionReport
 
   // The phone alias points at this tenant from outside the t: prefix.
   const phone = await redis().get<string>(`t:${tenantId}:phone`);
-  const keys = await findTenantKeys(tenantId);
+  const keys = keysToDelete(await findTenantKeys(tenantId), tenantId, schedulesListed);
   if (phone) {
     const alias = aliasKey(String(phone));
     const owner = await redis().get<string | number>(alias);
