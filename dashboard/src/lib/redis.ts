@@ -225,6 +225,50 @@ export async function getArtifacts(tenantId: string, limit = 100): Promise<Artif
   return out;
 }
 
+// ── You: notes, reminders, linked chats, decisions, export ────────────────
+
+export type SavedNote = {
+  path: string;
+  kind: "memory" | "preferences" | "needs";
+  title: string;
+  body: string;
+};
+
+/** Mirrors .flue/lib/notebook.ts — path `preferences/voice` is hash `note:preferences:voice`. */
+export async function listNotes(tenantId: string): Promise<SavedNote[]> {
+  const paths = ((await redis().zrange(k(tenantId, "notes"), 0, -1, { rev: true })) ?? []).map(String);
+  if (paths.length === 0) return [];
+  const pipe = redis().pipeline();
+  for (const path of paths) pipe.hgetall(k(tenantId, "note", path.replace("/", ":")));
+  const rows = (await pipe.exec()) as (Record<string, string> | null)[];
+  const out: SavedNote[] = [];
+  paths.forEach((path, i) => {
+    const r = rows[i];
+    if (!r?.body) return;
+    const kind = path.startsWith("needs/") ? "needs" : path.startsWith("memory/") ? "memory" : "preferences";
+    out.push({ path, kind, title: String(r.title || path), body: String(r.body) });
+  });
+  return out;
+}
+
+export type SavedReminder = { id: string; label: string; message: string };
+
+/** Mirrors .flue/lib/schedules.ts. */
+export async function listReminders(tenantId: string): Promise<SavedReminder[]> {
+  const ids = ((await redis().zrange(k(tenantId, "jobs"), 0, -1, { rev: true })) ?? []).map(String);
+  if (ids.length === 0) return [];
+  const pipe = redis().pipeline();
+  for (const id of ids) pipe.hgetall(k(tenantId, "job", id));
+  const rows = (await pipe.exec()) as (Record<string, string> | null)[];
+  const out: SavedReminder[] = [];
+  ids.forEach((id, i) => {
+    const r = rows[i];
+    if (!r?.message || !r.label) return;
+    out.push({ id, label: String(r.label), message: String(r.message) });
+  });
+  return out;
+}
+
 // ── You: linked chats, decisions on what Sezar learned, export ────────────
 
 /** The iMessage number linked from Telegram (/link), if any. */

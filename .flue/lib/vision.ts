@@ -1,6 +1,6 @@
 import {
   DEFAULT_VISION_FALLBACK_MODEL,
-  MAIN_MODEL_ID,
+  VISION_MODEL_ID,
 } from "./models.js";
 
 // Photo → structured text for the tool-enabled agent turn.
@@ -168,13 +168,13 @@ export async function describeImage(
       const raw = await requestVision(image, prompt, {
         baseUrl: "https://api.tokenfactory.nebius.com/v1",
         apiKey: nebiusKey,
-        model: MAIN_MODEL_ID,
+        model: VISION_MODEL_ID,
         attempts: 2,
       });
-      return { ...parseVision(raw), model: `nebius/${MAIN_MODEL_ID}` };
+      return { ...parseVision(raw), model: `nebius/${VISION_MODEL_ID}` };
     } catch (err) {
       console.warn(
-        `[vision] primary ${MAIN_MODEL_ID} failed; using Gemma fallback:`,
+        `[vision] primary ${VISION_MODEL_ID} failed; using Gemma fallback:`,
         err,
       );
     }

@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { getSessionTenantId } from "@/lib/auth";
-import { computeKcalGoal, getActiveAssumptions, getLinkedPhone, getProfile } from "@/lib/redis";
+import { computeKcalGoal, getActiveAssumptions, getLinkedPhone, getProfile, listNotes, listReminders } from "@/lib/redis";
 import { decideAssumption, unlinkMyPhone } from "./actions";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +18,12 @@ const ACTIVITY: Record<string, string> = {
 export default async function You() {
   const tenantId = await getSessionTenantId();
   if (!tenantId) redirect("/");
-  const [profile, assumptions, phone] = await Promise.all([
+  const [profile, assumptions, phone, notes, reminders] = await Promise.all([
     getProfile(tenantId),
     getActiveAssumptions(tenantId, 50),
     getLinkedPhone(tenantId),
+    listNotes(tenantId),
+    listReminders(tenantId),
   ]);
   const goal = computeKcalGoal(profile);
   const onIMessage = tenantId.startsWith("im:");
@@ -59,6 +61,49 @@ export default async function You() {
           <p className="page-meta">Nothing yet. Health details stay optional until a question needs them.</p>
         )}
         <p className="page-meta">To change any of this, just tell Sezar.</p>
+      </section>
+
+      <section className="you">
+        <h2 className="you-h">Notes</h2>
+        {notes.length ? (
+          <ul className="learned">
+            {notes.map((n) => (
+              <li key={n.path}>
+                <span className="learned-text">
+                  {n.title}
+                  <span className="learned-meta">
+                    {n.kind === "preferences" ? "preference" : n.kind === "needs" ? "need" : "memory"}
+                    {n.body !== n.title ? ` — ${n.body.length > 240 ? `${n.body.slice(0, 240)}…` : n.body}` : ""}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="page-meta">
+            Nothing saved yet. Tell Sezar a preference, a need, or something to remember — it keeps that after the chat
+            moves on.
+          </p>
+        )}
+      </section>
+
+      <section className="you">
+        <h2 className="you-h">Reminders</h2>
+        {reminders.length ? (
+          <ul className="learned">
+            {reminders.map((r) => (
+              <li key={r.id}>
+                <span className="learned-text">
+                  {r.label}
+                  <span className="learned-meta">{r.message}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="page-meta">No reminders. Ask Sezar to text you — a daily nudge to log dinner, for instance.</p>
+        )}
+        <p className="page-meta">To change or cancel one, tell Sezar.</p>
       </section>
 
       <section className="you">
@@ -120,8 +165,8 @@ export default async function You() {
       <section className="you">
         <h2 className="you-h">Your data</h2>
         <p className="page-meta">
-          Download everything Sezar stores about you — meals, profile, places, what it learned, published links and
-          your conversation — as one file.
+          Download everything Sezar stores about you — meals, profile, notes, reminders, places, what it learned,
+          published links and your conversation — as one file.
         </p>
         <a className="chip-btn" href="/api/export" download>
           Download my data

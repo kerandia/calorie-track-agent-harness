@@ -15,7 +15,11 @@ build order. Those choices are not implemented yet.
 - Telegram webhook ingestion with per-user ordering, deduplication, burst
   coalescing, retries, and serialized Flue turns.
 - Tenant-prefixed persistent state: meals, daily totals, profile, assumptions,
-  photo memory, semantic meal recall, and Flue session persistence.
+  photo memory, a notebook of preferences / needs / memories, semantic meal
+  recall, and Flue session persistence.
+- User reminders: one QStash schedule (or one delayed message) per ask, text
+  stored verbatim, delivered back to the chat it was created in. The Monday
+  admin digest is a separate standing schedule. Neither is a poller.
 - An ephemeral Upstash Box Linux computer created lazily for an agent turn.
   `run_shell` and `run_code` can install packages, fetch public URLs, parse files,
   calculate results, and make charts. The box receives `TENANT_ID` but has no

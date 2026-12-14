@@ -1,7 +1,7 @@
 /**
  * Opt-in people-research regression for Sezar.
  *
- * Calls the real GLM-5.3-Flash and Exa. Not part of `npm test`.
+ * Calls the real chat model (DeepSeek V4 Pro) and Exa. Not part of `npm test`.
  *
  *   npm run eval:people
  *
@@ -154,7 +154,8 @@ const endpoint = (): Endpoint | null => {
       url: "https://api.tokenfactory.nebius.com/v1/chat/completions",
       key: process.env.NEBIUS_API_KEY,
       model: MAIN_MODEL_ID,
-      ...(effort !== "off" ? { reasoning: effort } : {}),
+      // reasoning_effort was measured on GLM. Don't send it to the chat model.
+      ...(effort !== "off" && /glm|zai-org/i.test(MAIN_MODEL_ID) ? { reasoning: effort } : {}),
     };
   }
   if (process.env.OPENROUTER_API_KEY) {
@@ -269,7 +270,7 @@ const runTurn = async (
 const howToRun = (): string =>
   [
     "People-research eval was not run.",
-    "It calls GLM-5.3-Flash and Exa, so it stays out of `npm test`.",
+    `It calls ${MAIN_MODEL_ID} and Exa, so it stays out of \`npm test\`.`,
     "",
     "  EXA_API_KEY=... NEBIUS_API_KEY=... npm run eval:people",
     "",

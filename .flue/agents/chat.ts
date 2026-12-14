@@ -6,6 +6,8 @@ import { createPlacesCapability } from "../capabilities/places.js";
 import { createSearchCapability } from "../capabilities/search.js";
 import { createPlanningCapability } from "../capabilities/planning.js";
 import { createDashboardCapability } from "../capabilities/dashboard.js";
+import { createNotebookCapability } from "../capabilities/notebook.js";
+import { createSchedulesCapability } from "../capabilities/schedules.js";
 import {
   deleteMealById,
   getActiveAssumptions,
@@ -45,9 +47,9 @@ import { pickModel, tripBreaker } from "../lib/modelHealth.js";
 import { describeImage } from "../lib/vision.js";
 import { redisSessionStore } from "../lib/sessionStore.js";
 import {
+  contextWindowFor,
   DEFAULT_VISION_FALLBACK_MODEL,
   MAIN_MODEL,
-  MAIN_MODEL_CONTEXT_WINDOW,
   WORKING_CONTEXT_TOKENS,
 } from "../lib/models.js";
 
@@ -71,6 +73,16 @@ const InputSchema = v.object({
   voice: v.optional(v.boolean()),
   /** Photos in the burst beyond the per-turn cap — not analyzed. */
   photosDropped: v.optional(v.number()),
+  /**
+   * The chat this turn arrived on. Frozen onto any reminder created this
+   * turn, so a Telegram ask is not delivered to a previous iMessage chat.
+   */
+  replyRoute: v.optional(
+    v.union([
+      v.object({ channel: v.literal("telegram"), chatId: v.number() }),
+      v.object({ channel: v.literal("imessage"), spaceId: v.string(), phone: v.string() }),
+    ]),
+  ),
 });
 
 /** Local wall-clock for the user, if we know their timezone. */
@@ -323,7 +335,7 @@ export default async function chat({ init, payload }: FlueContext) {
   const noteAssumptionTool: ToolDef = {
     name: "note_assumption",
     description:
-      "Record an INFERENCE about the user that goes beyond their explicit profile (e.g. 'tends to skip breakfast on weekdays', 'feels better on high-protein meals', 'is in a cutting phase'). For explicit facts like allergies, preferences, goals — use update_profile instead. One assumption per call.",
+      "Record an INFERENCE about the user that goes beyond what they stated (e.g. 'tends to skip breakfast on weekdays', 'feels better on high-protein meals'). Explicit profile facts (allergies, age, kcal target) go to update_profile. A preference, an ongoing need, or a fact they want remembered goes to save_note. One assumption per call.",
     parameters: Type.Object({
       text: Type.String({
         description: "One sentence describing the inference.",
@@ -369,7 +381,7 @@ export default async function chat({ init, payload }: FlueContext) {
   const updateProfileTool: ToolDef = {
     name: "update_profile",
     description:
-      "Update the user's profile. Use during onboarding to capture demographics/preferences AND any time during normal conversation when the user reveals something new about themselves ('I'm vegan now', 'I'm allergic to peanuts', 'my goal is 1800 kcal'). Pass only the fields being set or changed.",
+      "Update the structured profile (name, age, body, activity, kcal target, allergies, likes and dislikes, location, timezone). Use it when they state one of those facts. A standing preference, an ongoing need, or anything else they want remembered goes to save_note, not here. Pass only the fields being set or changed.",
     parameters: Type.Object({
       name: Type.Optional(Type.String()),
       age: Type.Optional(Type.Number()),
@@ -584,11 +596,14 @@ export default async function chat({ init, payload }: FlueContext) {
   const search = createSearchCapability();
   const planning = createPlanningCapability();
   const dashboard = createDashboardCapability(input.tenantId);
+  const notebook = createNotebookCapability(input.tenantId);
+  const schedules = createSchedulesCapability(input.tenantId, input.replyRoute);
   const approvalReply = await artifacts.handleApproval(input.text);
   if (approvalReply !== undefined) return { reply: approvalReply };
 
   // Nebius normally; the same model on OpenRouter while Nebius is degraded.
   const model = await pickModel();
+  const contextWindow = contextWindowFor(model);
   const harness = await init({
     model,
     // Sezar's persona and standing rules live in .flue/roles/sezar.md and ride
@@ -600,7 +615,7 @@ export default async function chat({ init, payload }: FlueContext) {
     // Compact once the transcript passes WORKING_CONTEXT_TOKENS (Flue triggers
     // at contextWindow - reserveTokens), keeping the last ~10k tokens verbatim.
     compaction: {
-      reserveTokens: MAIN_MODEL_CONTEXT_WINDOW - WORKING_CONTEXT_TOKENS,
+      reserveTokens: contextWindow - WORKING_CONTEXT_TOKENS,
       keepRecentTokens: 10_000,
     },
     tools: [
@@ -614,6 +629,8 @@ export default async function chat({ init, payload }: FlueContext) {
       updateAssumptionStatusTool,
       updateProfileTool,
       getProfileTool,
+      ...notebook.tools,
+      ...schedules.tools,
       runShellTool,
       runCodeTool,
       ...artifacts.tools,
@@ -713,8 +730,10 @@ export default async function chat({ init, payload }: FlueContext) {
 
   let pendingFeedback: MealRecord[] = [];
   let activeAssumptions: Awaited<ReturnType<typeof getActiveAssumptions>> = [];
+  let notebookLine: string | undefined;
+  let scheduleLine: string | undefined;
   try {
-    [pendingFeedback, activeAssumptions] = await Promise.all([
+    [pendingFeedback, activeAssumptions, notebookLine, scheduleLine] = await Promise.all([
       getMealsAwaitingFeedback(
         input.tenantId,
         15 * 60 * 1000,
@@ -722,6 +741,8 @@ export default async function chat({ init, payload }: FlueContext) {
         1,
       ),
       getActiveAssumptions(input.tenantId, 5),
+      notebook.contextLine(),
+      schedules.contextLine(),
     ]);
   } catch (err) {
     console.warn("[chat] context fetch failed:", err);
@@ -742,6 +763,8 @@ export default async function chat({ init, payload }: FlueContext) {
         `.`,
     );
   }
+  if (notebookLine) ctx.push(notebookLine);
+  if (scheduleLine) ctx.push(scheduleLine);
   if (!onboarded) {
     ctx.push(
       `[OPTIONAL HEALTH PROFILE] Missing: ${missingFields.join(", ")}. Only ask when needed for the user's current health question. Never interrupt travel, maps, pages, or other tasks for health onboarding. Save voluntarily supplied facts via update_profile.`,

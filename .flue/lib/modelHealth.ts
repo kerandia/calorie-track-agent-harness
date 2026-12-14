@@ -3,11 +3,11 @@ import { FALLBACK_MODEL, MAIN_MODEL, MAIN_MODEL_ID } from "./models.js";
 
 // Circuit breaker for the main model provider.
 //
-// GLM-5.3-Flash on Nebius normally answers a call in ~3-4 s. When Nebius is
-// degraded (seen: median 74 s, max 249 s per call for an hour) a turn blows
-// through every budget. We keep the last few Nebius call times; once the
-// median of recent calls is slow — or a turn hits its deadline — new turns go
-// to the same model on OpenRouter for a cool-down, then Nebius is tried again.
+// The chat model on Nebius. When Nebius is degraded (seen on the previous
+// model: median 74 s, max 249 s per call for an hour) a turn blows through
+// every budget. We keep the last few Nebius call times; once the median of
+// recent calls is slow — or a turn hits its deadline — new turns go to the
+// same model on OpenRouter for a cool-down, then Nebius is tried again.
 // A turn never switches provider midway: the choice is made at its start.
 
 let _redis: Redis | null = null;

@@ -34,6 +34,8 @@ export const WATCHED_TOOLS = [
   "import_google_maps_list",
   "log_meal",
   "dashboard_link",
+  "save_note",
+  "schedule_message",
 ];
 
 const CHANNELS = ["telegram", "imessage"];

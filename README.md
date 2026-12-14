@@ -13,14 +13,15 @@ Calorie tracking is the first vertical; the architecture is built to extend into
 - **Conversational onboarding.** Age / height / weight / activity / allergies gathered chat-first; the daily kcal target is computed (Mifflin-St Jeor) or set explicitly.
 - **Proactive feedback.** The agent asks "how did that meal feel?" some time after a log, and records the sentiment on the meal.
 - **Assumption ledger.** Inferences the agent makes about you ("tends to skip breakfast") are stored with confidence levels, shown on the dashboard, and confirmable/rejectable.
-- **Persistent memory.** One continuous conversation per user, stored in Redis, so it survives deploys and instance restarts; older turns are compacted into a summary once the transcript passes ~60k tokens.
+- **Persistent memory.** One continuous conversation per user, stored in Redis, so it survives deploys and instance restarts; older turns are compacted into a summary once the transcript passes ~60k tokens. A notebook beside that (`preferences/`, `needs/`, `memory/`) keeps what they asked to be remembered after compaction — standing preferences and needs ride in every turn; memories are an index the agent can open.
+- **Reminders.** "Text me at 8 to log dinner" becomes one QStash schedule (or one delayed message) per ask. The stored sentence is what gets sent, back to the chat it was asked in. Cancelling deletes the schedule. There is no always-on poller.
 - **A computer of its own.** For tasks no tool covers (compute a weekly average, parse a recipe URL), the agent spins up an ephemeral Linux sandbox (Upstash Box) and runs code. This is the first step toward a general personal agent; persistent browser sessions, credential vaulting, and long-lived workspaces are intentionally separate future capabilities.
 - **Pages it publishes for you.** Ask for a trip plan, a weekly meal plan or a shopping list and the agent writes a self-contained HTML page, hosts it on Upstash Blob under your tenant prefix, and sends you the link. "Add day 3" updates the same URL.
 - **Maps it publishes for you.** Places (an itinerary, restaurants near the hotel, "what's within 10 min walk of X") become a live interactive map via [MapToAgent](https://maptoagent.xyz): grouped pins, routes per day, walk/bike/drive reach areas. Same link on update.
-- **Web dashboard.** Four tabs: Health (calorie calendar, trend, meal log), Saved (place lists with search, notes and Google Maps links), Published (every page and map, open / copy link) and You (profile, what Sezar learned with confirm / reject, linked chats, download-my-data). Login is a one-time link Sezar sends (`/login`, or `dashboard_link` straight to a tab or list).
-- **Your data.** Download everything from the You tab; delete everything from chat with `/deletemydata` then `DELETE` (code-checked, not the model). Deletion runs in the agent because only it holds every credential: Redis, Vector, Blob pages and MapToAgent maps. Conversation records from before one-session-per-tenant aren't keyed by tenant and expire within 90 days.
-- **Resilience.** A circuit breaker (`lib/modelHealth.ts`) moves new turns from Nebius to the same GLM-5.3-Flash on OpenRouter for 10 minutes when recent Nebius calls are slow or a turn overruns. Every turn has a 7-minute budget (`AbortSignal` on the Flue prompt), so an overrun stops the run and still replies instead of running on after the user saw an error; the internal call waits for that budget instead of Node's 300 s header default. Sandbox commands are killed after 45 s. Google's shared-list endpoint rate-limits our server at times: 429/5xx are retried twice, then a refresh falls back to the saved copy.
-- **Monitoring.** Pseudonymous product metrics in Redis (`lib/metrics.ts`: users as keyed HMACs; active days, first-seen, turns by channel, tools, tokens, reply times, errors, sandbox command kinds; no content). An Admin tab on the dashboard (Redis set `admins`) shows users, actives, weekly retention cohorts, tool usage and costs, and a Monday digest (`./deploy-cloudrun.sh digest-schedule`, QStash cron → `/internal/digest`) messages the admins the week's numbers with anything worth a look.
+- **Web dashboard.** Four tabs: Health (calorie calendar, trend, meal log), Saved (place lists with search, notes and Google Maps links), Published (every page and map, open / copy link) and You (profile, saved notes, reminders, what Sezar learned with confirm / reject, linked chats, download-my-data). Login is a one-time link Sezar sends (`/login`, or `dashboard_link` straight to a tab or list).
+- **Your data.** Download everything from the You tab; delete everything from chat with `/deletemydata` then `DELETE` (code-checked, not the model). Deletion runs in the agent because only it holds every credential: Redis, Vector, Blob pages, MapToAgent maps and the QStash schedules behind reminders. Conversation records from before one-session-per-tenant aren't keyed by tenant and expire within 90 days.
+- **Resilience.** A circuit breaker (`lib/modelHealth.ts`) moves new turns from Nebius to the same DeepSeek V4 Pro on OpenRouter for 10 minutes when recent Nebius calls are slow or a turn overruns. Every turn has a 7-minute budget (`AbortSignal` on the Flue prompt), so an overrun stops the run and still replies instead of running on after the user saw an error; the internal call waits for that budget instead of Node's 300 s header default. Sandbox commands are killed after 45 s. Google's shared-list endpoint rate-limits our server at times: 429/5xx are retried twice, then a refresh falls back to the saved copy.
+- **Monitoring.** Pseudonymous product metrics in Redis (`lib/metrics.ts`: users as keyed HMACs; active days, first-seen, turns by channel, tools, tokens, reply times, errors, sandbox command kinds; no content). An Admin tab on the dashboard (Redis set `admins`) shows users, actives, weekly retention cohorts, tool usage and costs, and a Monday digest (`./deploy-cloudrun.sh digest-schedule`, QStash cron → `/internal/digest`) messages the admins the week's numbers with anything worth a look. That digest is the only standing cron. User reminders are separate: each one is its own QStash schedule, created when they ask and removed when they cancel (`/internal/job`).
 
 ## Architecture
 
@@ -38,8 +39,8 @@ graph LR
   F --> B[Upstash Box sandbox]
   F -->|publish_page| BL[(Upstash Blob · public bucket)]
   F -->|publish_map| MR[MapToAgent · maptoagent.xyz]
-  F -->|text + tools| N[Nebius · GLM-5.3-Flash]
-  P -->|photo, primary| N
+  F -->|text + tools| N[Nebius · DeepSeek V4 Pro]
+  P -->|photo, primary| G2[Nebius · GLM-5.3-Flash]
   P -->|photo fallback| G[Gemma vision via OpenRouter]
   P -->|sendMessage| TG
   D[Next.js dashboard · Vercel] --> R
@@ -98,24 +99,24 @@ Beyond chat replies the agent can hand the user a link — a page it wrote, or a
 
 ### One session per tenant (and the bug that hid it)
 
-Flue keys a session's storage by `[instanceId, harness, sessionName]`, where `instanceId` is the `<id>` segment of the agent URL. The processor used to call `/agents/chat/<telegram update_id>`, so every message opened a brand-new session: the bot had no conversation memory at all (one user had 45 one-turn sessions in Redis), and everything that looked like memory came from the Redis-side context block. The URL now carries the tenant id, so a user has exactly one conversation. Compaction is tuned for chat (`WORKING_CONTEXT_TOKENS` in `lib/models.ts`): the model has a 1M window, but re-sending a huge transcript every Telegram turn is slow and pricey, so older turns are summarised past ~60k tokens with the last 10k kept verbatim.
+Flue keys a session's storage by `[instanceId, harness, sessionName]`, where `instanceId` is the `<id>` segment of the agent URL. The processor used to call `/agents/chat/<telegram update_id>`, so every message opened a brand-new session: the bot had no conversation memory at all (one user had 45 one-turn sessions in Redis), and everything that looked like memory came from the Redis-side context block. The URL now carries the tenant id, so a user has exactly one conversation. Compaction is tuned for chat (`WORKING_CONTEXT_TOKENS` in `lib/models.ts`): re-sending a huge transcript every turn is slow and pricey, so older turns are summarised past ~60k tokens with the last 10k kept verbatim. The notebook is how a fact survives that summary.
 
 ### Latency: reasoning budget, timeouts, telemetry
 
-GLM-5.3-Flash thinks before it answers; on a map-building turn that was ~3k hidden tokens per model call and the single biggest latency cost (a first trip plan took 321s, past the processor's timeout). Flue registers custom models with `reasoning: false` and never sends an effort level, so `app.ts` adds `reasoning_effort` (env `NEBIUS_REASONING_EFFORT`, default `low`) at the HTTP layer for Nebius chat completions that carry tools; vision calls are exempt because they describe better with thinking on. Timeouts are sized for real turns (agent 480s, drain deadline 60s, lock 600s, all inside Cloud Run's 600s request), and a turn longer than 40s sends a one-line "still working" bubble. Every model call and tool call emits a JSON log line (`llm_turn`, `tool_call`) with duration and token counts, queryable in Cloud Run Logs Explorer.
+Chat runs on DeepSeek V4 Pro. GLM-5.3-Flash still describes photos, and it thinks before it answers: a map-building turn on it once spent ~3k hidden tokens on top of a 1.5k-token tool call (147s). Flue registers custom models with `reasoning: false` and never sends an effort level, so `app.ts` adds `reasoning_effort` (env `NEBIUS_REASONING_EFFORT`, default `low`) at the HTTP layer only for Nebius tool calls that still name GLM-5.3-Flash. Vision calls carry no tools and describe better with thinking on, so they are left alone. Timeouts are sized for real turns (agent 480s, drain deadline 60s, lock 600s, all inside Cloud Run's 600s request), and a turn longer than 40s sends a one-line "still working" bubble. Every model call and tool call emits a JSON log line (`llm_turn`, `tool_call`) with duration and token counts, queryable in Cloud Run Logs Explorer.
 
 ### Persona in the system prompt
 
-Sezar's voice and standing rules live in `.flue/roles/sezar.md`, a Flue *role* compiled into the build and applied as the system prompt (`init({ role: "sezar" })`). Each turn's user message carries only a small `[context]` block (date, profile, assumptions, most recent logged meal, photo memory) and what the user actually sent. Previously the whole persona was prepended to every user message, so the transcript was ~90% repeated instructions and the model lost track of what the user had sent a few turns back.
+Sezar's voice and standing rules live in `.flue/roles/sezar.md`, a Flue *role* compiled into the build and applied as the system prompt (`init({ role: "sezar" })`). Each turn's user message carries only a small `[context]` block (date, profile, assumptions, saved notes, reminders, most recent logged meal, photo memory) and what the user actually sent. Previously the whole persona was prepended to every user message, so the transcript was ~90% repeated instructions and the model lost track of what the user had sent a few turns back.
 
 ## Stack
 
 | Concern | Choice | Why |
 |---|---|---|
 | Agent harness | [Flue](https://flueframework.com) | Sessions with pluggable persistence, typed tool definitions, structured output enforcement, sandbox abstraction — without renting a hosted agent platform |
-| LLM | GLM-5.3-Flash via [Nebius Token Factory](https://tokenfactory.nebius.com) | Fast, multimodal, strong tool-calling, and OpenAI-compatible |
+| LLM | DeepSeek V4 Pro via [Nebius Token Factory](https://tokenfactory.nebius.com), same model on OpenRouter as fallback | Stronger instruction-following and tool use than the flash model. OpenAI-compatible. 160k window on Nebius |
 | Vision | GLM-5.3-Flash via Nebius, with Gemma via OpenRouter as fallback | Photo → kind + structured description (inventory / portions / label numbers) feeds the tool-enabled agent turn and the photo memory; Gemma preserves image handling during Nebius vision failures |
-| State | Upstash Redis | Meal log, daily totals, profiles, assumptions, photo memory, per-user inbox, sessions, locks — all tenant-prefixed (`t:{telegramId}:*`) |
+| State | Upstash Redis | Meal log, daily totals, profiles, the notebook, reminders, assumptions, photo memory, per-user inbox, sessions, locks — all tenant-prefixed (`t:{telegramId}:*`) |
 | Semantic recall | Upstash Vector | "Have I logged eggs this week?" — embeddings per tenant namespace |
 | Agent compute | Upstash Box | Ephemeral per-turn Linux sandbox for `run_shell` / `run_code` tools |
 | Page hosting | Upstash Blob (**public** bucket) | Pages the agent writes (plans, lists) rendered into the Sezar shell, tenant-prefixed paths, unlisted URLs, updated in place under an etag |
@@ -123,7 +124,7 @@ Sezar's voice and standing rules live in `.flue/roles/sezar.md`, a Flue *role* c
 | Search | [Exa](https://exa.ai) | Live place discovery (Exa Places: address, coordinates, hours, reviews) and web search in one API |
 | Maps | [MapToAgent](https://maptoagent.xyz) | Typed places in, hosted interactive map URL out; groups, routes, isochrone reach areas; stable URL across updates |
 | Channel | Telegram (webhook; [grammY](https://grammy.dev) for local dev) | Free, has photos/voice, and the verified Telegram sender id doubles as the tenant key and dashboard identity; future channels need provider-specific sender verification |
-| Queue | Upstash QStash | Reliable "go drain this user's inbox" delivery + retries between webhook ack and agent turn |
+| Queue | Upstash QStash | Reliable "go drain this user's inbox" delivery + retries between webhook ack and agent turn. Also the weekly admin digest and each user reminder (one schedule per reminder, not a poller) |
 | Dashboard | Next.js on Vercel | Server-rendered reads of the shared Redis; zero-config deploys |
 
 ## Why TypeScript
@@ -176,7 +177,7 @@ curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/deleteWebhook"
 
 For the dashboard: `cd dashboard && cp .env.example .env.local && npm install && npm run dev` (a dev-only login bypass exists at `/api/auth/dev?id=<telegramId>`; production auth is the bot's `/login` magic link).
 
-People-research regression (real GLM-5.3-Flash and Exa, not part of `npm test`):
+People-research regression (real DeepSeek V4 Pro and Exa, not part of `npm test`):
 
 ```bash
 # needs EXA_API_KEY, NEBIUS_API_KEY (or OPENROUTER_API_KEY) and the EVAL_PEOPLE_* case. A filled-in .env is picked up.

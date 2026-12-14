@@ -12,7 +12,7 @@ export async function GET() {
   const exported = {
     exported_at: new Date().toISOString(),
     about:
-      "Everything Sezar stores about you: meals, daily totals, profile, what it learned (assumptions), photo memory, " +
+      "Everything Sezar stores about you: meals, daily totals, profile, saved notes, reminders, what it learned (assumptions), photo memory, " +
       "saved place lists, published pages and maps (with links), and the conversation. Keys are storage keys.",
     data: await exportTenantData(tenantId),
   };

@@ -20,11 +20,12 @@ export type ReplyMarkup =
   | { remove_keyboard: true }
   | { inline_keyboard: { text: string; callback_data: string }[][] };
 
+/** False when Telegram rejects the send, so a reminder can be retried. */
 export async function sendMessage(
   chatId: number,
   text: string,
   replyMarkup?: ReplyMarkup,
-): Promise<void> {
+): Promise<boolean> {
   const res = await fetch(api("sendMessage"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -39,7 +40,9 @@ export async function sendMessage(
   });
   if (!res.ok) {
     console.error(`sendMessage failed ${res.status}: ${await res.text().catch(() => "")}`);
+    return false;
   }
+  return true;
 }
 
 /** Stop a tapped button's spinner, optionally with a short toast. */
@@ -165,14 +168,15 @@ export function telegramChannel(chatId: number): Channel {
     maxBubbles: 3,
     // Telegram clears the typing action after ~5s.
     typingRefreshMs: 4000,
-    sendText: (text, opts) =>
-      sendMessage(
+    sendText: async (text, opts) => {
+      await sendMessage(
         chatId,
         text,
         opts?.actions?.length
           ? { inline_keyboard: [opts.actions.map((a) => ({ text: a.label, callback_data: a.data }))] }
           : undefined,
-      ),
+      );
+    },
     sendTyping: () => sendTyping(chatId),
     sendVoice: (audio) => sendVoice(chatId, audio),
     fetchMedia: async (media) => {
