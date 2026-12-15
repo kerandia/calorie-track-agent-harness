@@ -8,7 +8,7 @@
  * Both ids are registered in app.ts. The OpenRouter id is the same model on
  * another provider, used while Nebius is degraded (lib/modelHealth.ts).
  */
-export const MAIN_MODEL_ID = "deepseek-ai/DeepSeek-V4-Pro";
+export const MAIN_MODEL_ID = "deepseek-ai/DeepSeek-V4-Pro-0813";
 export const MAIN_MODEL = `nebius/${MAIN_MODEL_ID}`;
 /** Nebius serves this model with a 160k window. Compaction math must use it. */
 export const MAIN_MODEL_CONTEXT_WINDOW = 163_840;
