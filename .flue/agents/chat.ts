@@ -45,11 +45,13 @@ import { createSessionBox, shellQuote, type SessionBox } from "../lib/box.js";
 import { recordShellCommand, shellCommandKind } from "../lib/metrics.js";
 import { pickModel, tripBreaker } from "../lib/modelHealth.js";
 import { describeImage } from "../lib/vision.js";
-import { redisSessionStore } from "../lib/sessionStore.js";
+import { chatSessionKey, turnSessionStore } from "../lib/sessionStore.js";
 import {
   contextWindowFor,
   DEFAULT_VISION_FALLBACK_MODEL,
+  LARGE_BACKLOG_MODEL,
   MAIN_MODEL,
+  MAIN_MODEL_MAX_INPUT_TOKENS,
   WORKING_CONTEXT_TOKENS,
 } from "../lib/models.js";
 
@@ -601,8 +603,18 @@ export default async function chat({ init, payload }: FlueContext) {
   const approvalReply = await artifacts.handleApproval(input.text);
   if (approvalReply !== undefined) return { reply: approvalReply };
 
+  // Flue checks for compaction only when a turn's last message is the
+  // model's, and here every turn ends on the `finish` tool's result — so it
+  // almost never fired, and transcripts grew to 850k tokens. The transcript
+  // is measured before the turn instead, and compacted below when it's over.
+  const sessions = turnSessionStore();
+  const backlog = await sessions.peek(chatSessionKey(input.tenantId));
+
   // Nebius normally; the same model on OpenRouter while Nebius is degraded.
-  const model = await pickModel();
+  // A backlog too big for the chat model even to summarise gets one turn on
+  // a 1M-window model, which compacts it first.
+  let model = await pickModel();
+  if (backlog > MAIN_MODEL_MAX_INPUT_TOKENS) model = LARGE_BACKLOG_MODEL;
   const contextWindow = contextWindowFor(model);
   const harness = await init({
     model,
@@ -611,9 +623,10 @@ export default async function chat({ init, payload }: FlueContext) {
     // so the transcript was ~90% repeated instructions and the model kept
     // losing what the user had actually sent a few turns earlier.
     role: "sezar",
-    persist: redisSessionStore,
-    // Compact once the transcript passes WORKING_CONTEXT_TOKENS (Flue triggers
-    // at contextWindow - reserveTokens), keeping the last ~10k tokens verbatim.
+    persist: sessions.store,
+    // Flue's own trigger (contextWindow - reserveTokens = WORKING_CONTEXT_TOKENS)
+    // stays for the turns that do end on a model message; keep ~10k recent
+    // tokens verbatim either way.
     compaction: {
       reserveTokens: contextWindow - WORKING_CONTEXT_TOKENS,
       keepRecentTokens: 10_000,
@@ -641,6 +654,21 @@ export default async function chat({ init, payload }: FlueContext) {
     ],
   });
   const session = await harness.session(input.tenantId);
+  const before = sessions.largest();
+  if (before > WORKING_CONTEXT_TOKENS) {
+    const started = Date.now();
+    try {
+      await session.compact();
+      // Flue logs a failed summary and resolves anyway; only a smaller
+      // transcript means it worked.
+      const after = sessions.largest();
+      const evt = after < before ? "session_compacted" : "session_compact_failed";
+      console.log(JSON.stringify({ evt, model, before, after, ms: Date.now() - started }));
+    } catch (err) {
+      // The turn still runs; the next one tries again.
+      console.warn(JSON.stringify({ evt: "session_compact_failed", model, before, error: String(err).slice(0, 300) }));
+    }
+  }
 
   // ── Photos in this burst: describe all of them in parallel ───────────────
   const images = [

@@ -29,3 +29,113 @@ export const redisSessionStore: SessionStore = {
     await redis().del(key(id));
   },
 };
+
+/**
+ * Flue's storage key for a tenant's chat session: agent instance = tenant
+ * (app.ts posts to /agents/chat/<tenant>), harness "default", session name =
+ * tenant. Mirrors createSessionStorageKey in @flue/runtime.
+ */
+export const chatSessionKey = (tenantId: string): string =>
+  `agent-session:${JSON.stringify([tenantId, "default", tenantId])}`;
+
+/**
+ * Characters per token for the estimate below. On a real transcript DeepSeek
+ * counted ~3.1 characters per token (chars/4 under-counted by a fifth);
+ * estimating high only means compacting a little early.
+ */
+const CHARS_PER_TOKEN = 3;
+
+type Entry = {
+  type?: string;
+  id?: string;
+  parentId?: string | null;
+  message?: { content?: unknown };
+  summary?: string;
+  firstKeptEntryId?: string;
+};
+
+/** Long base64 payloads (image blocks) are not what the model is billed for as text. */
+const withoutBlobs = (k: string, v: unknown): unknown =>
+  k === "data" && typeof v === "string" && v.length > 1_000 ? "" : v;
+
+/**
+ * Estimated tokens of the transcript the model is sent next turn: the latest
+ * compaction's summary plus every message from the point it kept, on the
+ * branch that ends at the session's leaf.
+ */
+export function activeContextTokens(data: SessionData | null | undefined): number {
+  const d = data as unknown as { entries?: Entry[]; leafId?: string | null } | null | undefined;
+  const entries = Array.isArray(d?.entries) ? d.entries : [];
+  if (entries.length === 0) return 0;
+
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const branch: Entry[] = [];
+  const seen = new Set<Entry>();
+  for (let e = d?.leafId ? byId.get(d.leafId) : undefined; e && !seen.has(e); e = e.parentId ? byId.get(e.parentId) : undefined) {
+    seen.add(e);
+    branch.push(e);
+  }
+  const path = branch.length > 0 ? branch.reverse() : entries;
+
+  let start = 0;
+  let chars = 0;
+  for (let i = path.length - 1; i >= 0; i--) {
+    const e = path[i]!;
+    if (e.type !== "compaction") continue;
+    chars += e.summary?.length ?? 0;
+    const kept = path.findIndex((x) => x.id === e.firstKeptEntryId);
+    start = kept >= 0 ? kept : i + 1;
+    break;
+  }
+  for (const e of path.slice(start)) {
+    if (e.type === "message") chars += JSON.stringify(e.message?.content ?? "", withoutBlobs).length;
+  }
+  return Math.ceil(chars / CHARS_PER_TOKEN);
+}
+
+/**
+ * One turn's view of the session store. `peek` reads a transcript before the
+ * harness exists (to pick a model that can hold it) and hands that same copy
+ * to Flue's first load, so it costs no second read. Every load and save
+ * records the transcript's estimated size.
+ */
+export function turnSessionStore(base: SessionStore = redisSessionStore) {
+  const peeked = new Map<string, SessionData | null>();
+  const sizes = new Map<string, number>();
+  const store: SessionStore = {
+    async load(id) {
+      let data: SessionData | null;
+      if (peeked.has(id)) {
+        data = peeked.get(id) ?? null;
+        peeked.delete(id);
+      } else {
+        data = await base.load(id);
+      }
+      sizes.set(id, activeContextTokens(data));
+      return data;
+    },
+    async save(id, data) {
+      sizes.set(id, activeContextTokens(data));
+      await base.save(id, data);
+    },
+    async delete(id) {
+      sizes.delete(id);
+      await base.delete(id);
+    },
+  };
+  return {
+    store,
+    /** Estimated tokens of a stored transcript, read now. */
+    async peek(id: string): Promise<number> {
+      const data = await base.load(id);
+      peeked.set(id, data);
+      const tokens = activeContextTokens(data);
+      sizes.set(id, tokens);
+      return tokens;
+    },
+    /** Largest transcript this turn has loaded or saved, in estimated tokens. */
+    largest(): number {
+      return Math.max(0, ...sizes.values());
+    },
+  };
+}
