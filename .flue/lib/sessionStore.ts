@@ -78,6 +78,46 @@ export async function rewriteSessionFinishReply(
 export const chatSessionKey = (tenantId: string): string =>
   `agent-session:${JSON.stringify([tenantId, "default", tenantId])}`;
 
+const messageText = (content: unknown): string => {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block) => {
+      if (!block || typeof block !== "object") return "";
+      const b = block as { type?: string; text?: string };
+      return b.type === "text" && typeof b.text === "string" ? b.text : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+};
+
+/** Last few user/assistant texts, for grounding a post-draft check. */
+export function conversationExcerpt(data: SessionData | null | undefined, maxChars = 3_000): string {
+  const entries = Array.isArray(data?.entries) ? data.entries : [];
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const e = entry as { type?: string; message?: { role?: string; content?: unknown } };
+    if (e.type !== "message") continue;
+    const role = e.message?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    const text = messageText(e.message?.content).trim();
+    if (!text) continue;
+    lines.push(`${role}: ${text.slice(0, 800)}`);
+  }
+  return lines.slice(-8).join("\n").slice(-maxChars);
+}
+
+export async function recentConversation(
+  tenantId: string,
+  store: SessionStore = redisSessionStore,
+): Promise<string> {
+  try {
+    return conversationExcerpt(await store.load(chatSessionKey(tenantId)));
+  } catch {
+    return "";
+  }
+}
+
 /**
  * Characters per token for the estimate below. On a real transcript DeepSeek
  * counted ~3.1 characters per token (chars/4 under-counted by a fifth);

@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  completeChat,
+  consistencyIssues,
+  evidenceBlock,
   preserveLinks,
+  relevantPassage,
+  runVerificationSearches,
   sanitizeSearchQuery,
   shouldVerifyReply,
   verifyReply,
 } from "../.flue/lib/verifier.js";
-import { replaceFinishReply } from "../.flue/lib/sessionStore.js";
+import { conversationExcerpt, replaceFinishReply } from "../.flue/lib/sessionStore.js";
 import type { SessionData } from "@flue/runtime";
 
 const longPlan = (extra = ""): string =>
@@ -23,6 +28,28 @@ test("shouldVerifyReply skips meal logs, greetings, and short replies", () => {
       userText: "kaydet: iki yumurta",
       reply: "kaydettim. 180 kcal, bugün 620.",
       toolsUsed: ["log_meal"],
+    }),
+    false,
+  );
+});
+
+test("shouldVerifyReply keeps own-data summaries and pending approvals off the audit path", () => {
+  const weekly =
+    "this week you logged 14 meals and 11,240 kcal, average 1,605 a day. protein sat around 98g. " +
+    "tuesday and friday were the heavy days at 2,100 and 1,980. weekend breakfasts were light. " +
+    "you're 240 under the 1,850 target on most days. nothing here needs a web lookup. " +
+    "keep the same pattern tomorrow and the weekly average should stay near target.";
+  assert.ok(weekly.length >= 280);
+  assert.equal(
+    shouldVerifyReply({ userText: "how did this week go?", reply: weekly, toolsUsed: ["query_meals", "get_daily_totals"] }),
+    false,
+  );
+  assert.equal(
+    shouldVerifyReply({
+      userText: "plan a ski trip for new year",
+      reply: `${"piste ".repeat(50)} draft page ready, confirm to publish.`,
+      toolsUsed: ["web_search", "publish_page"],
+      pendingApproval: true,
     }),
     false,
   );
@@ -143,6 +170,139 @@ test("verifyReply revises an inconsistent draft and fails open on errors", async
   assert.equal(skipped.triggered, false);
   assert.equal(skipped.skipped, "fast_path");
   delete process.env.EXA_API_KEY;
+});
+
+test("consistencyIssues catches headcount drift and a budget that does not add up", () => {
+  const user = "We're two people in Berlin meeting a friend from Paris for a ski trip around New Year. Budget?";
+  const reply =
+    "two of you plus a paris friend. for 4 people the lift pass is €340, apartment €350, transfers €80, so around €900-1,200 all-in.";
+  const issues = consistencyIssues(user, reply);
+  assert.ok(issues.some((i) => /headcount/.test(i)));
+  assert.ok(issues.some((i) => /budget|amount/.test(i)));
+});
+
+test("completeChat treats finish_reason length as a failure", async () => {
+  process.env.NEBIUS_API_KEY = "test-key";
+  const fake = (async () =>
+    Response.json({
+      choices: [{ finish_reason: "length", message: { content: '{"ok":false' } }],
+    })) as typeof fetch;
+  await assert.rejects(
+    () =>
+      completeChat({
+        system: "You audit",
+        user: "draft",
+        maxTokens: 800,
+        timeoutMs: 5_000,
+        model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
+        fetchImpl: fake,
+      }),
+    /truncated/,
+  );
+  delete process.env.NEBIUS_API_KEY;
+});
+
+test("verifyReply revises when deterministic checks fail even if the model says ok", async () => {
+  const draft =
+    "two of you plus a paris friend. for 4 people + skis the lift pass is €340, apartment €400, transfers €80, so around €900-1,200. " +
+    "piste ".repeat(20);
+  let sawContext = false;
+  const result = await verifyReply({
+    userText: "We're two people in Berlin meeting a friend from Paris. Budget?",
+    reply: draft,
+    toolsUsed: ["web_search"],
+    evidence: { searches: [], pages: [] },
+    dateContext: "Current date: Tue, 2026-12-29.",
+    turnContext: "Profile: lives in Berlin. Notes: prefers trains.",
+    priorTurns: "user: we might go in january",
+    toolTrace: [{ name: "travel_times", result: "Berlin to resort: 6h by train" }],
+    model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
+    remainingMs: 60_000,
+    complete: async ({ system, user }) => {
+      if (system.includes("You audit")) {
+        sawContext = user.includes("lives in Berlin") && user.includes("travel_times") && user.includes("january");
+        return JSON.stringify({ ok: true, issues: [], claims: [] });
+      }
+      return "three of you. lift pass €440, apartment €400, transfers €80, about €920 before food.";
+    },
+  });
+  assert.equal(sawContext, true);
+  assert.equal(result.revised, true);
+  assert.match(result.reply, /three of you/);
+});
+
+test("evidenceBlock keeps read pages when search snippets would overflow the cap", () => {
+  const block = evidenceBlock({
+    searches: [{ query: "q", pages: [{ url: "https://example.com/a", snippet: "x".repeat(20_000) }] }],
+    pages: [{ url: "https://official.example/prices", excerpt: "6-day adult peak €440" }],
+  });
+  assert.match(block, /€440/);
+  assert.ok(block.length <= 12_000);
+});
+
+test("relevantPassage prefers the window that matches the query", () => {
+  const nav = "Home About Contact ".repeat(80);
+  const text = `${nav} Peak season 6-day adult Ski ALPIN CARD costs 440 euro. ${"footer ".repeat(40)}`;
+  assert.match(relevantPassage(text, "6-day adult lift pass price", 200), /440/);
+});
+
+test("verification reads one page per query, in parallel, and stops at the deadline", async () => {
+  process.env.EXA_API_KEY = "test-key";
+  const readUrls: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const started = Date.now();
+  const result = await runVerificationSearches(
+    ["berlin salzburg train duration 2026", "official lift pass price 2026/27"],
+    [],
+    fetch,
+    async (opts) => ({
+      places: [],
+      pages: [{ url: `https://example.com/${opts.query.includes("train") ? "train" : "pass"}`, title: opts.query }],
+    }),
+    async (url) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      readUrls.push(url);
+      await new Promise((r) => setTimeout(r, 40));
+      inFlight--;
+      return { url, text: `${"nav ".repeat(50)} useful 440 euro fare`, title: url };
+    },
+    5_000,
+  );
+  assert.deepEqual(readUrls.sort(), ["https://example.com/pass", "https://example.com/train"]);
+  assert.ok(maxInFlight >= 2);
+  assert.match(result.block, /440/);
+
+  const slow = await runVerificationSearches(
+    ["slow query about a timetable"],
+    [],
+    fetch,
+    async () => {
+      await new Promise((r) => setTimeout(r, 200));
+      return { places: [], pages: [{ url: "https://example.com/slow" }] };
+    },
+    async (url) => ({ url, text: "late" }),
+    30,
+  );
+  assert.ok(Date.now() - started < 2_000);
+  assert.doesNotMatch(slow.block, /example.com\/slow/);
+  delete process.env.EXA_API_KEY;
+});
+
+test("conversationExcerpt keeps recent user and assistant text", () => {
+  const data = {
+    version: 3,
+    entries: [
+      { type: "message", message: { role: "user", content: [{ type: "text", text: "we are three" }] } },
+      { type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } },
+    ],
+    leafId: null,
+    metadata: {},
+    createdAt: "",
+    updatedAt: "",
+  } as unknown as SessionData;
+  assert.match(conversationExcerpt(data), /we are three/);
 });
 
 test("replaceFinishReply updates the last finish payload", () => {

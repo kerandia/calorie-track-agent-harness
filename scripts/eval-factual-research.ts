@@ -281,6 +281,7 @@ const main = async (): Promise<number> => {
     toolsUsed,
     evidence: capability.getTurnEvidence(),
     dateContext: formatDateContext(EVAL_NOW, "Europe/Berlin", "2026-12-29"),
+    turnContext: formatDateContext(EVAL_NOW, "Europe/Berlin", "2026-12-29"),
     model: ep.flueModel,
     remainingMs: Math.max(0, deadline - Date.now()),
   });

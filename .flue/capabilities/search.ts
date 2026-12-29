@@ -22,12 +22,12 @@ export type SearchEvidencePage = {
 };
 
 export type SearchEvidence = {
-  searches: { query: string; pages: SearchEvidencePage[] }[];
+  searches: { query: string; pages: SearchEvidencePage[]; places?: string[] }[];
   pages: { url: string; title?: string; published?: string; excerpt: string }[];
 };
 
 const EVIDENCE_SNIPPET = 400;
-const EVIDENCE_PAGE = 1_200;
+const EVIDENCE_PAGE = 2_500;
 
 const clip = (s: string, max: number): string => (s.length <= max ? s : `${s.slice(0, max)}…`);
 
@@ -134,6 +134,9 @@ export function createSearchCapability() {
           ...(p.published ? { published: p.published } : {}),
           ...(p.snippet ? { snippet: clip(p.snippet, EVIDENCE_SNIPPET) } : {}),
         })),
+        ...(r.places.length
+          ? { places: r.places.slice(0, 8).map((p) => placeLine(p, 0).replace(/^\d+\.\s/, "")) }
+          : {}),
       });
       const out: string[] = [];
       if (r.places.length) {

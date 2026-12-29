@@ -45,7 +45,7 @@ import { createSessionBox, shellQuote, type SessionBox } from "../lib/box.js";
 import { recordShellCommand, shellCommandKind } from "../lib/metrics.js";
 import { pickModel, tripBreaker } from "../lib/modelHealth.js";
 import { describeImage } from "../lib/vision.js";
-import { chatSessionKey, rewriteSessionFinishReply, turnSessionStore } from "../lib/sessionStore.js";
+import { chatSessionKey, recentConversation, rewriteSessionFinishReply, turnSessionStore } from "../lib/sessionStore.js";
 import { formatDateContext } from "../lib/dateContext.js";
 import { verifyReply } from "../lib/verifier.js";
 import {
@@ -582,12 +582,15 @@ export default async function chat({ init, payload }: FlueContext) {
   const places = createPlacesCapability(input.tenantId);
   const search = createSearchCapability();
   const toolsUsed: string[] = [];
+  const toolTrace: { name: string; result: string }[] = [];
   const trackTools = (tools: ToolDef[]): ToolDef[] =>
     tools.map((tool) => ({
       ...tool,
       execute: async (args, signal) => {
         toolsUsed.push(tool.name);
-        return tool.execute(args, signal);
+        const result = await tool.execute(args, signal);
+        toolTrace.push({ name: tool.name, result: result.slice(0, 1_500) });
+        return result;
       },
     }));
   const planning = createPlanningCapability();
@@ -876,6 +879,10 @@ export default async function chat({ init, payload }: FlueContext) {
         evidence: search.getTurnEvidence(),
         dateContext: dateLine,
         model,
+        turnContext: ctx.join("\n"),
+        priorTurns: await recentConversation(input.tenantId),
+        toolTrace,
+        pendingApproval: Boolean(artifacts.pendingApproval()),
         privateTerms: [profile.name].filter((n): n is string => Boolean(n)),
         remainingMs: TURN_BUDGET_MS - (Date.now() - turnStarted),
       });
