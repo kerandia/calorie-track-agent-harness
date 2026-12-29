@@ -30,6 +30,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSearchCapability } from "../.flue/capabilities/search.js";
+import { formatDateContext } from "../.flue/lib/dateContext.js";
 import { FALLBACK_MODEL_ID, MAIN_MODEL_ID } from "../.flue/lib/models.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -82,9 +83,8 @@ const roleBody = (md: string): string => md.replace(/^---\r?\n[\s\S]*?\r?\n---\r
 /** Same shape as the chat agent's per-turn user message, minus meal state. */
 const contextMessage = (text: string): string => {
   const now = new Date();
-  const today = now.toISOString().slice(0, 10);
   return `[context]
-Today (UTC date — the meal database keys days by UTC date): ${today}. Now: ${now.toISOString()}.
+${formatDateContext(now, "Europe/Berlin")}
 Profile: Alp, based in Berlin. Onboarded — do not collect health fields.
 [/context]
 

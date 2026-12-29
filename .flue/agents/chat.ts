@@ -45,7 +45,9 @@ import { createSessionBox, shellQuote, type SessionBox } from "../lib/box.js";
 import { recordShellCommand, shellCommandKind } from "../lib/metrics.js";
 import { pickModel, tripBreaker } from "../lib/modelHealth.js";
 import { describeImage } from "../lib/vision.js";
-import { chatSessionKey, turnSessionStore } from "../lib/sessionStore.js";
+import { chatSessionKey, rewriteSessionFinishReply, turnSessionStore } from "../lib/sessionStore.js";
+import { formatDateContext } from "../lib/dateContext.js";
+import { verifyReply } from "../lib/verifier.js";
 import {
   contextWindowFor,
   DEFAULT_VISION_FALLBACK_MODEL,
@@ -86,23 +88,6 @@ const InputSchema = v.object({
     ]),
   ),
 });
-
-/** Local wall-clock for the user, if we know their timezone. */
-const formatLocalTime = (d: Date, tz?: string): string | undefined => {
-  if (!tz) return undefined;
-  try {
-    const s = new Intl.DateTimeFormat("en-GB", {
-      timeZone: tz,
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-    return `${s} ${tz}`;
-  } catch {
-    return undefined;
-  }
-};
 
 const formatElapsed = (seconds: number): string => {
   if (seconds < 60) return `${seconds}s`;
@@ -596,6 +581,15 @@ export default async function chat({ init, payload }: FlueContext) {
   });
   const places = createPlacesCapability(input.tenantId);
   const search = createSearchCapability();
+  const toolsUsed: string[] = [];
+  const trackTools = (tools: ToolDef[]): ToolDef[] =>
+    tools.map((tool) => ({
+      ...tool,
+      execute: async (args, signal) => {
+        toolsUsed.push(tool.name);
+        return tool.execute(args, signal);
+      },
+    }));
   const planning = createPlanningCapability();
   const dashboard = createDashboardCapability(input.tenantId);
   const notebook = createNotebookCapability(input.tenantId);
@@ -631,7 +625,7 @@ export default async function chat({ init, payload }: FlueContext) {
       reserveTokens: contextWindow - WORKING_CONTEXT_TOKENS,
       keepRecentTokens: 10_000,
     },
-    tools: [
+    tools: trackTools([
       logMealTool,
       updateMealTool,
       deleteMealTool,
@@ -651,7 +645,7 @@ export default async function chat({ init, payload }: FlueContext) {
       ...search.tools,
       ...planning.tools,
       ...dashboard.tools,
-    ],
+    ]),
   });
   const session = await harness.session(input.tenantId);
   const before = sessions.largest();
@@ -777,10 +771,8 @@ export default async function chat({ init, payload }: FlueContext) {
   }
 
   // ── Per-turn context block (the persona itself is in the system prompt) ──
-  const localTime = formatLocalTime(now, profile.timezone);
-  const ctx: string[] = [
-    `Today (UTC date — the meal database keys days by UTC date): ${today}. Now: ${now.toISOString()}${localTime ? ` = ${localTime}` : ""}.`,
-  ];
+  const dateLine = formatDateContext(now, profile.timezone, today);
+  const ctx: string[] = [dateLine];
   if (profileSummary) ctx.push(`Profile: ${profileSummary}.`);
   if (activeAssumptions.length > 0) {
     ctx.push(
@@ -865,6 +857,7 @@ export default async function chat({ init, payload }: FlueContext) {
 
   const promptText = `[context]\n${ctx.join("\n")}\n[/context]\n\n${msg.join("\n")}`;
 
+  const turnStarted = Date.now();
   try {
     const { data } = await session.prompt(promptText, {
       result: v.object({
@@ -874,10 +867,42 @@ export default async function chat({ init, payload }: FlueContext) {
       // background after the user has been told something went wrong.
       signal: AbortSignal.timeout(TURN_BUDGET_MS),
     });
+    let reply = data.reply;
+    try {
+      const verified = await verifyReply({
+        userText: text,
+        reply,
+        toolsUsed,
+        evidence: search.getTurnEvidence(),
+        dateContext: dateLine,
+        model,
+        privateTerms: [profile.name].filter((n): n is string => Boolean(n)),
+        remainingMs: TURN_BUDGET_MS - (Date.now() - turnStarted),
+      });
+      console.log(
+        JSON.stringify({
+          evt: "reply_verified",
+          triggered: verified.triggered,
+          issuesFound: verified.issuesFound,
+          searchesRun: verified.searchesRun,
+          revised: verified.revised,
+          durationMs: verified.durationMs,
+          ...(verified.skipped ? { skipped: verified.skipped } : {}),
+        }),
+      );
+      if (verified.revised) {
+        reply = verified.reply;
+        await rewriteSessionFinishReply(input.tenantId, data.reply, reply).catch((err) => {
+          console.warn("[chat] session reply rewrite failed:", err);
+        });
+      }
+    } catch (err) {
+      console.warn(JSON.stringify({ evt: "reply_verify_error", error: String(err).slice(0, 300) }));
+    }
     // A draft staged this turn rides along so the channel can attach
     // confirm / cancel buttons to the reply (Telegram).
     const approval = artifacts.pendingApproval();
-    return approval ? { ...data, approval } : data;
+    return approval ? { reply, approval } : { reply };
   } catch (err) {
     if (!isTimeout(err)) throw err;
     console.warn(JSON.stringify({ evt: "turn_budget_exceeded", model, budgetMs: TURN_BUDGET_MS }));

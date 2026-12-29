@@ -38,6 +38,22 @@ export const SEARCH_SNIPPET_CHARS = 2_000;
 export const PAGE_TEXT_CHARS = 12_000;
 export const PLACES_PAGE_CHARS = 60_000;
 
+/**
+ * Exa `contents.maxAgeHours` (livecrawl is deprecated; do not send both).
+ * Omit = cached copy of any age. Positive = refetch when older than this.
+ * 0 = live (fetched within ~60s). -1 = cache only. Cap 720.
+ *
+ * `startPublishedDate` is a different control: it drops hits with no
+ * published date, so official price and timetable pages often vanish.
+ */
+export const FRESH_MAX_AGE_HOURS = 24;
+export const LIVE_MAX_AGE_HOURS = 0;
+export const MAX_AGE_HOURS_MIN = -1;
+export const MAX_AGE_HOURS_MAX = 720;
+
+export const SEARCH_RECENCY = ["day", "week", "month", "year"] as const;
+export type SearchRecency = (typeof SEARCH_RECENCY)[number];
+
 export const exaConfigured = (): boolean => Boolean(process.env.EXA_API_KEY);
 
 type Fetch = typeof fetch;
@@ -160,6 +176,47 @@ const normalizeCategory = (category: string | undefined): ExaSearchCategory | un
   throw new Error(`Unsupported Exa category "${category}". Use people, company, or news, or omit it.`);
 };
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** YYYY-MM-DD for Exa `startPublishedDate`, counting back from `now`. */
+export function recencyToStartDate(recency: SearchRecency, now: Date = new Date()): string {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (recency === "day") d.setUTCDate(d.getUTCDate() - 1);
+  else if (recency === "week") d.setUTCDate(d.getUTCDate() - 7);
+  else if (recency === "month") d.setUTCMonth(d.getUTCMonth() - 1);
+  else d.setUTCFullYear(d.getUTCFullYear() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+export function normalizePublishedDate(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const day = value.trim().slice(0, 10);
+  return ISO_DATE.test(day) ? day : undefined;
+}
+
+export function normalizeMaxAgeHours(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value)) return undefined;
+  const n = Math.trunc(value);
+  if (n < MAX_AGE_HOURS_MIN || n > MAX_AGE_HOURS_MAX) {
+    throw new Error(`maxAgeHours must be an integer from ${MAX_AGE_HOURS_MIN} to ${MAX_AGE_HOURS_MAX}`);
+  }
+  return n;
+}
+
+/** People/company indexes reject publish-date filters with HTTP 400. */
+export const categorySupportsPublishedDate = (category: ExaSearchCategory | undefined): boolean =>
+  category !== "people" && category !== "company";
+
+/** How a published date is shown to the model. Undated pages stay unmarked. */
+export function publishedLabel(published: string | undefined, now: Date = new Date()): string {
+  if (!published) return "";
+  const ts = Date.parse(`${published.slice(0, 10)}T00:00:00.000Z`);
+  if (!Number.isFinite(ts)) return ` (${published})`;
+  const ageDays = Math.floor((now.getTime() - ts) / 86_400_000);
+  if (ageDays > 365) return ` (${published.slice(0, 10)} — >1y old)`;
+  return ` (${published.slice(0, 10)})`;
+}
+
 export type ExaDocument = {
   url: string;
   title?: string;
@@ -179,15 +236,17 @@ type ContentsOutcome =
 /** POST /contents. HTTP errors come back as `{ ok: false }`; network errors throw. */
 async function requestContents(
   urls: string[],
-  opts: { maxCharacters?: number },
+  opts: { maxCharacters?: number; maxAgeHours?: number },
   fetchImpl: Fetch,
 ): Promise<ContentsOutcome> {
+  const maxAgeHours = normalizeMaxAgeHours(opts.maxAgeHours);
   const res = await fetchImpl(`${API}/contents`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify({
       urls,
       text: { maxCharacters: opts.maxCharacters },
+      ...(maxAgeHours !== undefined ? { maxAgeHours } : {}),
     }),
     signal: AbortSignal.timeout(20_000),
   });
@@ -210,10 +269,14 @@ async function requestContents(
  */
 export async function fetchExaContents(
   urls: string[],
-  opts: { maxCharacters?: number } = {},
+  opts: { maxCharacters?: number; maxAgeHours?: number } = {},
   fetchImpl: Fetch = fetch,
 ): Promise<{ pages: ExaDocument[]; costUsd?: number }> {
-  const outcome = await requestContents(urls, { maxCharacters: opts.maxCharacters ?? PAGE_TEXT_CHARS }, fetchImpl);
+  const outcome = await requestContents(
+    urls,
+    { maxCharacters: opts.maxCharacters ?? PAGE_TEXT_CHARS, maxAgeHours: opts.maxAgeHours },
+    fetchImpl,
+  );
   if (!outcome.ok) throw new Error(outcome.error);
   return { pages: outcome.pages, ...(outcome.costUsd !== undefined ? { costUsd: outcome.costUsd } : {}) };
 }
@@ -227,8 +290,16 @@ export type ReadPageResult = {
 };
 
 /** Open one public URL via Exa /contents and return its text. */
-export async function readPage(url: string, fetchImpl: Fetch = fetch): Promise<ReadPageResult> {
-  const { pages, costUsd } = await fetchExaContents([url], { maxCharacters: PAGE_TEXT_CHARS }, fetchImpl);
+export async function readPage(
+  url: string,
+  fetchImpl: Fetch = fetch,
+  opts: { maxAgeHours?: number } = {},
+): Promise<ReadPageResult> {
+  const { pages, costUsd } = await fetchExaContents(
+    [url],
+    { maxCharacters: PAGE_TEXT_CHARS, maxAgeHours: opts.maxAgeHours },
+    fetchImpl,
+  );
   const page = pages[0];
   const text = page?.text ?? "";
   return {
@@ -248,10 +319,16 @@ export async function webSearch(
     lon?: number;
     numResults?: number;
     category?: ExaSearchCategory;
+    /** ISO date. Drops undated pages — do not use for official tariffs. */
+    startPublishedDate?: string;
+    maxAgeHours?: number;
   },
   fetchImpl: Fetch = fetch,
 ): Promise<WebSearchResult> {
   const category = normalizeCategory(opts.category);
+  const startPublishedDate =
+    categorySupportsPublishedDate(category) ? normalizePublishedDate(opts.startPublishedDate) : undefined;
+  const maxAgeHours = normalizeMaxAgeHours(opts.maxAgeHours);
   const userLocation =
     opts.lat !== undefined && opts.lon !== undefined
       ? { ...(opts.country ? { country: opts.country } : {}), latitude: opts.lat, longitude: opts.lon }
@@ -265,7 +342,11 @@ export async function webSearch(
       numResults: clampResults(opts.numResults),
       ...(category ? { category } : {}),
       ...(userLocation ? { userLocation } : {}),
-      contents: { highlights: { maxCharacters: SEARCH_HIGHLIGHT_CHARS } },
+      ...(startPublishedDate ? { startPublishedDate } : {}),
+      contents: {
+        highlights: { maxCharacters: SEARCH_HIGHLIGHT_CHARS },
+        ...(maxAgeHours !== undefined ? { maxAgeHours } : {}),
+      },
     }),
     signal: AbortSignal.timeout(20_000),
   });

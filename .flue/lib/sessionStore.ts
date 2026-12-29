@@ -31,6 +31,46 @@ export const redisSessionStore: SessionStore = {
 };
 
 /**
+ * After a post-draft revision, the user sees the corrected reply but the
+ * session still holds the finish-tool draft. Rewrite that last finish payload
+ * so the next turn does not plan from the uncorrected text.
+ */
+export function replaceFinishReply(data: SessionData, from: string, to: string): boolean {
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as { type?: string; message?: { role?: string; content?: unknown } };
+    if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+    const content = entry.message.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const call = block as { type?: string; name?: string; arguments?: Record<string, unknown> };
+      if (call.type !== "toolCall" || call.name !== "finish" || !call.arguments) continue;
+      if (call.arguments.reply === from || typeof call.arguments.reply === "string") {
+        call.arguments.reply = to;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function rewriteSessionFinishReply(
+  tenantId: string,
+  from: string,
+  to: string,
+  store: SessionStore = redisSessionStore,
+): Promise<boolean> {
+  if (!from || from === to) return false;
+  const id = chatSessionKey(tenantId);
+  const data = await store.load(id);
+  if (!data) return false;
+  if (!replaceFinishReply(data, from, to)) return false;
+  await store.save(id, data);
+  return true;
+}
+
+/**
  * Flue's storage key for a tenant's chat session: agent instance = tenant
  * (app.ts posts to /agents/chat/<tenant>), harness "default", session name =
  * tenant. Mirrors createSessionStorageKey in @flue/runtime.
