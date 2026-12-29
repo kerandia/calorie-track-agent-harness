@@ -14,7 +14,7 @@ import { recordSpend } from "./metrics.js";
 import type { SearchEvidence } from "../capabilities/search.js";
 
 export const VERIFY_MIN_REPLY_CHARS = 220;
-export const VERIFY_AUDIT_TIMEOUT_MS = 20_000;
+export const VERIFY_AUDIT_TIMEOUT_MS = 35_000;
 export const VERIFY_SEARCH_TIMEOUT_MS = 15_000;
 export const VERIFY_REVISE_TIMEOUT_MS = 25_000;
 export const VERIFY_MAX_SEARCHES = 5;
@@ -23,24 +23,29 @@ export const VERIFY_AUDIT_MAX_TOKENS = 2_500;
 export const VERIFY_REVISE_MAX_TOKENS = 4_000;
 export const VERIFY_EVIDENCE_CHARS = 12_000;
 
-const OWN_DATA_TOOLS = new Set([
+/** Meal, profile, and reminder tools. A turn that only uses these stays fast. */
+const FAST_PATH_TOOLS = new Set([
   "log_meal",
   "update_meal",
   "delete_meal",
   "query_meals",
   "get_daily_totals",
   "record_feedback",
-  "note_assumption",
-  "update_assumption_status",
   "update_profile",
   "get_profile",
+  "schedule_message",
+  "list_schedules",
+  "cancel_schedule",
+]);
+
+/** Notes and assumptions can ride along on a research answer; they do not exempt it. */
+const INCIDENTAL_TOOLS = new Set([
+  "note_assumption",
+  "update_assumption_status",
   "save_note",
   "read_note",
   "list_notes",
   "forget_note",
-  "schedule_message",
-  "list_schedules",
-  "cancel_schedule",
 ]);
 
 const SEARCH_TOOLS = new Set(["web_search", "read_page"]);
@@ -131,132 +136,13 @@ export function sanitizeSearchQuery(query: string, privateTerms: string[] = []):
   return q.slice(0, 240);
 }
 
-const WORD_NUM: Record<string, number> = {
-  two: 2,
-  three: 3,
-  four: 4,
-  five: 5,
-  six: 6,
-  zwei: 2,
-  drei: 3,
-  vier: 4,
-  fünf: 5,
-  funf: 5,
-  iki: 2,
-  üç: 3,
-  uc: 3,
-  dört: 4,
-  dort: 4,
-  beş: 5,
-  bes: 5,
-};
-
-const PEOPLE = String.raw`(?:people|persons?|of you|adults|pax|kişi|kisi|personen|leute)`;
-
-const parseCount = (raw: string): number | undefined => {
-  const n = WORD_NUM[raw.toLowerCase()] ?? Number(raw);
-  return Number.isInteger(n) && n >= 1 && n <= 12 ? n : undefined;
-};
-
-/** Party size implied by a user message or a draft, when it is explicit enough. */
-export function inferPartySize(text: string): number | undefined {
-  const t = text.toLowerCase();
-  const counted = [
-    ...t.matchAll(new RegExp(String.raw`\b(\d+|${Object.keys(WORD_NUM).join("|")})\s+${PEOPLE}\b`, "gi")),
-    ...t.matchAll(/\bgroup of (\d+|two|three|four|five|six)\b/gi),
-    ...t.matchAll(/\b(\d+|two|three|four|five|six)-person\b/gi),
-  ]
-    .map((m) => parseCount(m[1] ?? ""))
-    .filter((n): n is number => n !== undefined);
-
-  let base = counted[0];
-  if (base === undefined) {
-    const pair = t.match(new RegExp(String.raw`\b(two|2|zwei|iki)\b.{0,40}\b${PEOPLE}\b`));
-    if (pair) base = 2;
-  }
-  if (base === undefined) return counted[0];
-
-  const extraFriend =
-    /\b(?:plus |meeting |with )?(?:a |one |1 )?(?:friend|arkadaş|arkadas|freund(?:in)?)\b/i.test(t) &&
-    !counted.includes(base + 1);
-  return extraFriend ? base + 1 : base;
-}
-
-export function replyPartySizes(text: string): number[] {
-  const t = text.toLowerCase();
-  const found = [
-    ...t.matchAll(new RegExp(String.raw`\b(\d+|${Object.keys(WORD_NUM).join("|")})\s+${PEOPLE}\b`, "gi")),
-    ...t.matchAll(/\bgroup of (\d+|two|three|four|five|six)\b/gi),
-    ...t.matchAll(/\b(\d+|two|three|four|five|six)-person\b/gi),
-  ]
-    .map((m) => parseCount(m[1] ?? ""))
-    .filter((n): n is number => n !== undefined);
-  return [...new Set(found)];
-}
-
-type Money = { value: number; raw: string };
-
-const parseMoney = (raw: string): number => Number(raw.replace(/[^\d.]/g, "").replace(/\.(?=.*\.)/g, ""));
-
-export function extractMoney(text: string): Money[] {
-  const out: Money[] = [];
-  const re =
-    /(?:€|eur|\$|£)\s*(\d{2,5}(?:[.,]\d{3})?(?:[.,]\d{1,2})?)|(\d{2,5}(?:[.,]\d{3})?)\s*(?:€|eur|euro)/gi;
-  for (const m of text.matchAll(re)) {
-    const raw = m[1] ?? m[2] ?? "";
-    const value = parseMoney(raw.replace(",", ""));
-    if (value >= 20) out.push({ value, raw: m[0] });
-  }
-  return out;
-}
-
-/** Stated total vs the other currency amounts in the same reply. */
-export function budgetMismatch(reply: string): string | undefined {
-  const amounts = extractMoney(reply);
-  if (amounts.length < 3) return undefined;
-  const totalHint =
-    /(?:total|all-?in|insgesamt|zusammen|toplam|around|about|~)\s*(?:€|eur|\$|£)?\s*(\d{2,5})\s*(?:[-–]|to)\s*(?:€|eur|\$|£)?\s*(\d{2,5})/i.exec(
-      reply,
-    ) ??
-    /(?:total|all-?in|insgesamt|zusammen|toplam)\s*(?:€|eur|\$|£)?\s*(\d{2,5})/i.exec(reply);
-  const parts = amounts.map((a) => a.value);
-  if (totalHint) {
-    const lo = Number(totalHint[1]);
-    const hi = Number(totalHint[2] ?? totalHint[1]);
-    const lineItems = parts.filter((n) => n < lo || n > hi);
-    if (lineItems.length >= 2) {
-      const sum = lineItems.reduce((a, b) => a + b, 0);
-      if (hi < sum * 0.85 || lo > sum * 1.2) {
-        return `budget total ${lo}${hi !== lo ? `–${hi}` : ""} does not match line items summing to ${sum}`;
-      }
-    }
-  }
-  const total = Math.max(...parts);
-  const rest = parts.filter((n) => n !== total);
-  if (rest.length >= 2) {
-    const sum = rest.reduce((a, b) => a + b, 0);
-    if (total > sum * 1.15 || total < sum * 0.7) {
-      return `largest amount ${total} does not match the other amounts summing to ${sum}`;
-    }
-  }
-  return undefined;
-}
-
-export function consistencyIssues(userText: string, reply: string, extraContext = ""): string[] {
-  const issues: string[] = [];
-  const expected = inferPartySize(`${userText}\n${extraContext}`);
-  if (expected !== undefined) {
-    const stated = replyPartySizes(reply);
-    const drift = stated.filter((n) => n !== expected);
-    if (drift.length) issues.push(`headcount drifted: user party is ${expected}, reply says ${drift.join(", ")}`);
-  }
-  const budget = budgetMismatch(reply);
-  if (budget) issues.push(budget);
-  return issues;
+/** Cheap gate helper: a currency mark is enough; amounts are not parsed. */
+export function hasCurrency(text: string): boolean {
+  return /(?:€|\$|£|\beur(?:o)?\b)/i.test(text);
 }
 
 const mealLike = (reply: string): boolean =>
-  /\b(kcal|protein|macros?|öğün|ogun|kalori)\b/i.test(reply) && extractMoney(reply).length === 0;
+  /\b(kcal|protein|macros?|öğün|ogun|kalori)\b/i.test(reply) && !hasCurrency(reply);
 
 export function shouldVerifyReply(input: {
   userText: string;
@@ -272,8 +158,9 @@ export function shouldVerifyReply(input: {
   const tools = input.toolsUsed;
   const usedSearch = tools.some((t) => SEARCH_TOOLS.has(t));
   const usedResearch = tools.some((t) => RESEARCH_TOOLS.has(t));
-  const onlyOwnData = tools.length > 0 && tools.every((t) => OWN_DATA_TOOLS.has(t));
-  if (onlyOwnData) return false;
+  const substantive = tools.filter((t) => !INCIDENTAL_TOOLS.has(t));
+  const onlyFastPath = substantive.length > 0 && substantive.every((t) => FAST_PATH_TOOLS.has(t));
+  if (onlyFastPath) return false;
   if (!usedResearch && mealLike(reply)) return false;
 
   const digits = digitCount(reply);
@@ -507,7 +394,7 @@ export async function verifyReply(input: VerifyInput): Promise<VerifyResult> {
         skipped: input.pendingApproval ? "pending_approval" : "fast_path",
       });
     }
-    if (input.remainingMs !== undefined && input.remainingMs < 25_000) {
+    if (input.remainingMs !== undefined && input.remainingMs < 40_000) {
       return done({ reply: original, triggered: true, skipped: "budget" });
     }
 
@@ -517,7 +404,6 @@ export async function verifyReply(input: VerifyInput): Promise<VerifyResult> {
     const read = input.read ?? readPage;
     const remaining = input.remainingMs ?? 60_000;
     const auditTimeout = Math.min(VERIFY_AUDIT_TIMEOUT_MS, Math.max(5_000, remaining - 5_000));
-    const deterministic = consistencyIssues(input.userText, original, `${input.priorTurns ?? ""}\n${input.turnContext ?? ""}`);
 
     const auditRaw = await complete({
       system: AUDIT_SYSTEM,
@@ -530,7 +416,6 @@ export async function verifyReply(input: VerifyInput): Promise<VerifyResult> {
         `Tools used: ${input.toolsUsed.join(", ") || "(none)"}`,
         `Tool results:\n${toolTraceBlock(input.toolTrace)}`,
         `Evidence from this turn:\n${evidenceBlock(input.evidence)}`,
-        deterministic.length ? `Deterministic checks already failed:\n${deterministic.join("\n")}` : "",
       ]
         .filter(Boolean)
         .join("\n\n"),
@@ -541,22 +426,21 @@ export async function verifyReply(input: VerifyInput): Promise<VerifyResult> {
     });
 
     const audit = extractJson(auditRaw);
-    if (!audit && deterministic.length === 0) {
+    if (!audit) {
       return done({ reply: original, triggered: true, skipped: "audit_parse" });
     }
 
-    const modelIssues = audit && Array.isArray(audit.issues) ? audit.issues.map(String).filter(Boolean) : [];
-    if (audit?.headcount_user != null && audit?.headcount_reply != null) {
+    const issues = Array.isArray(audit.issues) ? audit.issues.map(String).filter(Boolean) : [];
+    if (audit.headcount_user != null && audit.headcount_reply != null) {
       const a = Number(audit.headcount_user);
       const b = Number(audit.headcount_reply);
       if (Number.isFinite(a) && Number.isFinite(b) && a !== b) {
-        modelIssues.push(`headcount drifted: user party is ${a}, reply says ${b}`);
+        issues.push(`headcount drifted: user party is ${a}, reply says ${b}`);
       }
     }
-    if (audit?.budget_ok === false) modelIssues.push("budget arithmetic does not add up");
-    const issues = [...new Set([...deterministic, ...modelIssues])];
-    const queries = audit ? claimsToQueries(audit) : [];
-    const ok = issues.length === 0 && (audit?.ok === true || !audit);
+    if (audit.budget_ok === false) issues.push("budget arithmetic does not add up");
+    const queries = claimsToQueries(audit);
+    const ok = issues.length === 0 && audit.ok === true;
     if (ok) {
       return done({ reply: original, triggered: true, issuesFound: 0 });
     }

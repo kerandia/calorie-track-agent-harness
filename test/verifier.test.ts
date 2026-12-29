@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   completeChat,
-  consistencyIssues,
   evidenceBlock,
+  hasCurrency,
   preserveLinks,
   relevantPassage,
   runVerificationSearches,
@@ -42,6 +42,14 @@ test("shouldVerifyReply keeps own-data summaries and pending approvals off the a
   assert.ok(weekly.length >= 280);
   assert.equal(
     shouldVerifyReply({ userText: "how did this week go?", reply: weekly, toolsUsed: ["query_meals", "get_daily_totals"] }),
+    false,
+  );
+  assert.equal(
+    shouldVerifyReply({
+      userText: "logged lunch and remember I live in Berlin",
+      reply: weekly,
+      toolsUsed: ["log_meal", "save_note"],
+    }),
     false,
   );
   assert.equal(
@@ -172,13 +180,33 @@ test("verifyReply revises an inconsistent draft and fails open on errors", async
   delete process.env.EXA_API_KEY;
 });
 
-test("consistencyIssues catches headcount drift and a budget that does not add up", () => {
-  const user = "We're two people in Berlin meeting a friend from Paris for a ski trip around New Year. Budget?";
+test("hasCurrency is only a gate helper and does not judge arithmetic", () => {
+  assert.equal(hasCurrency("hotels around €120, €150 or €180"), true);
+  assert.equal(hasCurrency("€1.200 for the week"), true);
+  assert.equal(hasCurrency("logged. 480 kcal, you're at 1.4k today"), false);
+});
+
+test("an incidental note or assumption does not exempt a fact-heavy reply", () => {
   const reply =
-    "two of you plus a paris friend. for 4 people the lift pass is €340, apartment €350, transfers €80, so around €900-1,200 all-in.";
-  const issues = consistencyIssues(user, reply);
-  assert.ok(issues.some((i) => /headcount/.test(i)));
-  assert.ok(issues.some((i) => /budget|amount/.test(i)));
+    "saalbach works for three of you. lift pass €440, apartment €400, about €840 before travel. " +
+    "berlin is a change in munich, paris needs a connection. new year is tomorrow so book what is left. " +
+    "piste ".repeat(12);
+  assert.equal(
+    shouldVerifyReply({
+      userText: "ski trip around new year from berlin and paris, rough budget?",
+      reply,
+      toolsUsed: ["save_note"],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldVerifyReply({
+      userText: "ski trip around new year from berlin and paris, rough budget?",
+      reply,
+      toolsUsed: ["note_assumption"],
+    }),
+    true,
+  );
 });
 
 test("completeChat treats finish_reason length as a failure", async () => {
@@ -202,7 +230,7 @@ test("completeChat treats finish_reason length as a failure", async () => {
   delete process.env.NEBIUS_API_KEY;
 });
 
-test("verifyReply revises when deterministic checks fail even if the model says ok", async () => {
+test("verifyReply trusts the model's structured headcount and budget fields", async () => {
   const draft =
     "two of you plus a paris friend. for 4 people + skis the lift pass is €340, apartment €400, transfers €80, so around €900-1,200. " +
     "piste ".repeat(20);
@@ -217,11 +245,18 @@ test("verifyReply revises when deterministic checks fail even if the model says 
     priorTurns: "user: we might go in january",
     toolTrace: [{ name: "travel_times", result: "Berlin to resort: 6h by train" }],
     model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
-    remainingMs: 60_000,
+    remainingMs: 80_000,
     complete: async ({ system, user }) => {
       if (system.includes("You audit")) {
         sawContext = user.includes("lives in Berlin") && user.includes("travel_times") && user.includes("january");
-        return JSON.stringify({ ok: true, issues: [], claims: [] });
+        return JSON.stringify({
+          ok: false,
+          headcount_user: 3,
+          headcount_reply: 4,
+          budget_ok: false,
+          issues: [],
+          claims: [],
+        });
       }
       return "three of you. lift pass €440, apartment €400, transfers €80, about €920 before food.";
     },
@@ -229,6 +264,36 @@ test("verifyReply revises when deterministic checks fail even if the model says 
   assert.equal(sawContext, true);
   assert.equal(result.revised, true);
   assert.match(result.reply, /three of you/);
+});
+
+test("verifyReply does not rewrite a correct reply just because several prices appear", async () => {
+  const draft =
+    "three hotel options near the station: €120, €150, €180 a night. me and my friend, 2 people, €300 per person for the week. " +
+    "piste ".repeat(20);
+  const result = await verifyReply({
+    userText: "hotel ideas for me and my friend, 2 people, near the station",
+    reply: draft,
+    toolsUsed: ["web_search"],
+    evidence: { searches: [], pages: [] },
+    dateContext: "Current date: Tue, 2026-12-29.",
+    model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
+    remainingMs: 80_000,
+    complete: async ({ system }) => {
+      if (system.includes("You audit")) {
+        return JSON.stringify({
+          ok: true,
+          headcount_user: 2,
+          headcount_reply: 2,
+          budget_ok: true,
+          issues: [],
+          claims: [],
+        });
+      }
+      throw new Error("should not revise a correct draft");
+    },
+  });
+  assert.equal(result.revised, false);
+  assert.equal(result.reply, draft);
 });
 
 test("evidenceBlock keeps read pages when search snippets would overflow the cap", () => {
