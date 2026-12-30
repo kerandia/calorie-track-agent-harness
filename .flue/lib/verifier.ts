@@ -19,9 +19,12 @@ export const VERIFY_SEARCH_TIMEOUT_MS = 15_000;
 export const VERIFY_REVISE_TIMEOUT_MS = 25_000;
 export const VERIFY_MAX_SEARCHES = 5;
 export const VERIFY_MAX_PAGE_READS = 5;
-export const VERIFY_AUDIT_MAX_TOKENS = 2_500;
-export const VERIFY_REVISE_MAX_TOKENS = 4_000;
+// Headroom in case a model reasons anyway: reasoning tokens count against max_tokens.
+export const VERIFY_AUDIT_MAX_TOKENS = 5_000;
+export const VERIFY_REVISE_MAX_TOKENS = 8_000;
 export const VERIFY_EVIDENCE_CHARS = 12_000;
+/** Below this much turn time, skip the check rather than start one that cannot finish. */
+export const VERIFY_MIN_REMAINING_MS = 90_000;
 
 /** Meal, profile, and reminder tools. A turn that only uses these stays fast. */
 const FAST_PATH_TOOLS = new Set([
@@ -226,6 +229,17 @@ const extractJson = (raw: string): Record<string, unknown> | null => {
   }
 };
 
+/**
+ * DeepSeek V4 Pro reasons before it answers. With thinking on, the audit took
+ * 12-35s+ and a research-reply rewrite 30-50s, so both blew their timeouts and
+ * the draft went out unchecked. With thinking off on Nebius: ~3s and ~4s, and
+ * the audit still caught the same issues. Only sent where that was measured.
+ */
+export const thinkingOffParams = (url: string, modelId: string): Record<string, unknown> =>
+  url.includes("nebius.com") && modelId.startsWith("deepseek-ai/")
+    ? { chat_template_kwargs: { thinking: false } }
+    : {};
+
 const chatEndpoint = (model: string): { url: string; key: string; modelId: string } | null => {
   if (model === FALLBACK_MODEL || model.startsWith("openrouter/")) {
     const key = process.env.OPENROUTER_API_KEY;
@@ -254,6 +268,7 @@ export const completeChat: CompleteFn = async ({ system, user, maxTokens, timeou
         { role: "user", content: user },
       ],
       max_tokens: maxTokens,
+      ...thinkingOffParams(ep.url, ep.modelId),
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -394,7 +409,7 @@ export async function verifyReply(input: VerifyInput): Promise<VerifyResult> {
         skipped: input.pendingApproval ? "pending_approval" : "fast_path",
       });
     }
-    if (input.remainingMs !== undefined && input.remainingMs < 40_000) {
+    if (input.remainingMs !== undefined && input.remainingMs < VERIFY_MIN_REMAINING_MS) {
       return done({ reply: original, triggered: true, skipped: "budget" });
     }
 

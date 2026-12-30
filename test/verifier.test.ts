@@ -9,6 +9,7 @@ import {
   runVerificationSearches,
   sanitizeSearchQuery,
   shouldVerifyReply,
+  VERIFY_MIN_REMAINING_MS,
   verifyReply,
 } from "../.flue/lib/verifier.js";
 import { conversationExcerpt, replaceFinishReply } from "../.flue/lib/sessionStore.js";
@@ -133,7 +134,7 @@ test("verifyReply revises an inconsistent draft and fails open on errors", async
     dateContext: "Current date: Tue, 2026-12-29.",
     model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
     privateTerms: ["Alp"],
-    remainingMs: 60_000,
+    remainingMs: 150_000,
     complete,
     search: async (opts) => {
       searches.push(opts.query);
@@ -156,7 +157,7 @@ test("verifyReply revises an inconsistent draft and fails open on errors", async
     evidence: { searches: [], pages: [] },
     dateContext: "Current date: Tue, 2026-12-29.",
     model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
-    remainingMs: 60_000,
+    remainingMs: 150_000,
     complete: async () => {
       throw new Error("timeout");
     },
@@ -209,6 +210,23 @@ test("an incidental note or assumption does not exempt a fact-heavy reply", () =
   );
 });
 
+test("completeChat turns DeepSeek thinking off on Nebius and leaves other models alone", async () => {
+  process.env.NEBIUS_API_KEY = "test-key";
+  const bodies: Record<string, unknown>[] = [];
+  const fake = (async (_url: string, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content: "ok" } }] });
+  }) as typeof fetch;
+  const call = (model: string) =>
+    completeChat({ system: "s", user: "u", maxTokens: 100, timeoutMs: 5_000, model, fetchImpl: fake });
+
+  await call("nebius/deepseek-ai/DeepSeek-V4-Pro-0813");
+  await call("nebius/zai-org/GLM-5.3-Flash");
+  assert.deepEqual(bodies[0]!.chat_template_kwargs, { thinking: false });
+  assert.equal("chat_template_kwargs" in bodies[1]!, false);
+  delete process.env.NEBIUS_API_KEY;
+});
+
 test("completeChat treats finish_reason length as a failure", async () => {
   process.env.NEBIUS_API_KEY = "test-key";
   const fake = (async () =>
@@ -245,7 +263,7 @@ test("verifyReply trusts the model's structured headcount and budget fields", as
     priorTurns: "user: we might go in january",
     toolTrace: [{ name: "travel_times", result: "Berlin to resort: 6h by train" }],
     model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
-    remainingMs: 80_000,
+    remainingMs: 150_000,
     complete: async ({ system, user }) => {
       if (system.includes("You audit")) {
         sawContext = user.includes("lives in Berlin") && user.includes("travel_times") && user.includes("january");
@@ -277,7 +295,7 @@ test("verifyReply does not rewrite a correct reply just because several prices a
     evidence: { searches: [], pages: [] },
     dateContext: "Current date: Tue, 2026-12-29.",
     model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
-    remainingMs: 80_000,
+    remainingMs: 150_000,
     complete: async ({ system }) => {
       if (system.includes("You audit")) {
         return JSON.stringify({
@@ -353,6 +371,24 @@ test("verification reads one page per query, in parallel, and stops at the deadl
   assert.ok(Date.now() - started < 2_000);
   assert.doesNotMatch(slow.block, /example.com\/slow/);
   delete process.env.EXA_API_KEY;
+});
+
+test("verifyReply skips the check when the turn has too little time left to finish it", async () => {
+  const draft = longPlan("group of four. total €900-1,200.");
+  const result = await verifyReply({
+    userText: "We're two people in Berlin meeting a friend from Paris for a ski trip around New Year. Budget?",
+    reply: draft,
+    toolsUsed: ["web_search"],
+    evidence: { searches: [], pages: [] },
+    dateContext: "Current date: Tue, 2026-12-29.",
+    model: "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
+    remainingMs: VERIFY_MIN_REMAINING_MS - 1,
+    complete: async () => {
+      throw new Error("should not run");
+    },
+  });
+  assert.equal(result.reply, draft);
+  assert.equal(result.skipped, "budget");
 });
 
 test("conversationExcerpt keeps recent user and assistant text", () => {
