@@ -8,7 +8,9 @@ import {
   SEARCH_RESULTS_MAX,
   fetchExaContents,
   parseExaPlaces,
+  publishedLabel,
   readPage,
+  recencyToStartDate,
   webSearch,
 } from "../.flue/lib/exa.js";
 
@@ -220,4 +222,57 @@ test("a non-OK contents response fails readPage and is ignored for a Places page
   assert.equal(r.places.length, 0);
   assert.equal(r.costUsd, 0.007);
   delete process.env.EXA_API_KEY;
+});
+
+test("search and readPage forward maxAgeHours and startPublishedDate only when set", async () => {
+  process.env.EXA_API_KEY = "test-key";
+  const calls: { url: string; body: Record<string, unknown> }[] = [];
+  const fake = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+    if (String(input).endsWith("/search")) {
+      return Response.json({ results: [{ url: "https://example.com/prices", title: "Prices" }] });
+    }
+    return Response.json({ results: [{ url: "https://example.com/prices", text: "Adult 440" }] });
+  }) as typeof fetch;
+
+  await webSearch({ query: "lift pass 2026/27" }, fake);
+  assert.equal(calls[0]!.body.startPublishedDate, undefined);
+  assert.deepEqual(calls[0]!.body.contents, { highlights: { maxCharacters: SEARCH_HIGHLIGHT_CHARS } });
+
+  calls.length = 0;
+  await webSearch({ query: "lift pass 2026/27", startPublishedDate: "2026-06-01", maxAgeHours: 24 }, fake);
+  assert.equal(calls[0]!.body.startPublishedDate, "2026-06-01");
+  assert.deepEqual(calls[0]!.body.contents, {
+    highlights: { maxCharacters: SEARCH_HIGHLIGHT_CHARS },
+    maxAgeHours: 24,
+  });
+
+  calls.length = 0;
+  await webSearch({ query: "ex founder", category: "people", startPublishedDate: "2026-01-01" }, fake);
+  assert.equal(calls[0]!.body.startPublishedDate, undefined);
+  assert.equal(calls[0]!.body.category, "people");
+
+  calls.length = 0;
+  await readPage("https://example.com/prices", fake);
+  assert.equal(calls[0]!.body.maxAgeHours, undefined);
+
+  calls.length = 0;
+  await readPage("https://example.com/prices", fake, { maxAgeHours: 24 });
+  assert.equal(calls[0]!.body.maxAgeHours, 24);
+  delete process.env.EXA_API_KEY;
+});
+
+test("recencyToStartDate counts back in UTC calendar days", () => {
+  const now = new Date("2026-12-29T15:00:00.000Z");
+  assert.equal(recencyToStartDate("day", now), "2026-12-28");
+  assert.equal(recencyToStartDate("week", now), "2026-12-22");
+  assert.equal(recencyToStartDate("month", now), "2026-11-29");
+  assert.equal(recencyToStartDate("year", now), "2025-12-29");
+});
+
+test("publishedLabel marks pages older than a year and leaves undated pages unmarked", () => {
+  const now = new Date("2026-12-29T00:00:00.000Z");
+  assert.equal(publishedLabel(undefined, now), "");
+  assert.equal(publishedLabel("2026-11-01", now), " (2026-11-01)");
+  assert.equal(publishedLabel("2024-01-15", now), " (2024-01-15 — >1y old)");
 });

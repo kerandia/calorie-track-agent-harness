@@ -31,12 +31,127 @@ export const redisSessionStore: SessionStore = {
 };
 
 /**
+ * After a post-draft revision, the user sees the corrected reply but the
+ * session still holds the finish-tool draft. Rewrite that last finish payload
+ * so the next turn does not plan from the uncorrected text.
+ */
+export function replaceFinishReply(data: SessionData, from: string, to: string): boolean {
+  const entries = Array.isArray(data.entries) ? data.entries : [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i] as { type?: string; message?: { role?: string; content?: unknown } };
+    if (entry.type !== "message" || entry.message?.role !== "assistant") continue;
+    const content = entry.message.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const call = block as { type?: string; name?: string; arguments?: Record<string, unknown> };
+      if (call.type !== "toolCall" || call.name !== "finish" || !call.arguments) continue;
+      if (call.arguments.reply === from || typeof call.arguments.reply === "string") {
+        call.arguments.reply = to;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function rewriteSessionFinishReply(
+  tenantId: string,
+  from: string,
+  to: string,
+  store: SessionStore = redisSessionStore,
+): Promise<boolean> {
+  if (!from || from === to) return false;
+  const id = chatSessionKey(tenantId);
+  const data = await store.load(id);
+  if (!data) return false;
+  if (!replaceFinishReply(data, from, to)) return false;
+  await store.save(id, data);
+  return true;
+}
+
+/**
  * Flue's storage key for a tenant's chat session: agent instance = tenant
  * (app.ts posts to /agents/chat/<tenant>), harness "default", session name =
  * tenant. Mirrors createSessionStorageKey in @flue/runtime.
  */
 export const chatSessionKey = (tenantId: string): string =>
   `agent-session:${JSON.stringify([tenantId, "default", tenantId])}`;
+
+const CONTEXT_BLOCK_RE = /\[context\][\s\S]*?\[\/context\]\s*/g;
+
+/**
+ * What was actually said in one message. User prompts start with a
+ * per-turn [context] block (date, profile, meals); that is dropped so the
+ * user's own words survive the length cap. Sezar's replies live in the
+ * `finish` tool call, not in text blocks.
+ */
+const messageText = (role: string, content: unknown): string => {
+  const parts: string[] = [];
+  if (typeof content === "string") parts.push(content);
+  else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const b = block as { type?: string; text?: unknown; name?: string; arguments?: { reply?: unknown } };
+      if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+      else if (b.type === "toolCall" && b.name === "finish" && typeof b.arguments?.reply === "string") {
+        parts.push(b.arguments.reply);
+      }
+    }
+  }
+  const text = parts.join("\n");
+  return role === "user" ? text.replace(CONTEXT_BLOCK_RE, "") : text;
+};
+
+/**
+ * Last few user/assistant messages, for grounding a post-draft check.
+ * With `skipLatestTurn`, the newest user message and everything after it
+ * (the turn being checked, which the verifier already gets on its own) is left out.
+ */
+export function conversationExcerpt(
+  data: SessionData | null | undefined,
+  maxChars = 3_000,
+  skipLatestTurn = false,
+): string {
+  const entries = Array.isArray(data?.entries) ? data.entries : [];
+  const lines: { role: string; text: string }[] = [];
+  for (const entry of entries) {
+    const e = entry as { type?: string; message?: { role?: string; content?: unknown } };
+    if (e.type !== "message") continue;
+    const role = e.message?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    const text = messageText(role, e.message?.content).trim();
+    if (!text) continue;
+    lines.push({ role, text });
+  }
+  if (skipLatestTurn) {
+    let lastUser = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i]!.role === "user") {
+        lastUser = i;
+        break;
+      }
+    }
+    if (lastUser >= 0) lines.length = lastUser;
+  }
+  return lines
+    .slice(-8)
+    .map((l) => `${l.role}: ${l.text.slice(0, 800)}`)
+    .join("\n")
+    .slice(-maxChars);
+}
+
+/** Turns before the one just answered. Call after `session.prompt` has saved it. */
+export async function recentConversation(
+  tenantId: string,
+  store: SessionStore = redisSessionStore,
+): Promise<string> {
+  try {
+    return conversationExcerpt(await store.load(chatSessionKey(tenantId)), 3_000, true);
+  } catch {
+    return "";
+  }
+}
 
 /**
  * Characters per token for the estimate below. On a real transcript DeepSeek
