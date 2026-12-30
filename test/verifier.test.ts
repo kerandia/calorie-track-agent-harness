@@ -370,6 +370,40 @@ test("conversationExcerpt keeps recent user and assistant text", () => {
   assert.match(conversationExcerpt(data), /we are three/);
 });
 
+test("conversationExcerpt keeps the user's words past the context block and Sezar's finish replies", () => {
+  const context = `[context]\n${"Today: 2026-12-29. Profile and meals. ".repeat(60)}\n[/context]\n\n`;
+  const user = (said: string) => ({
+    type: "message",
+    message: { role: "user", content: [{ type: "text", text: `${context}User says: "${said}"` }] },
+  });
+  const finish = (reply: string) => ({
+    type: "message",
+    message: { role: "assistant", content: [{ type: "toolCall", name: "finish", arguments: { reply } }] },
+  });
+  const data = {
+    version: 3,
+    entries: [
+      user("we are three people, budget 900 euro"),
+      finish("Three of you, 300 each works."),
+      user("what about trains?"),
+      finish("draft being checked"),
+    ],
+    leafId: null,
+    metadata: {},
+    createdAt: "",
+    updatedAt: "",
+  } as unknown as SessionData;
+
+  const all = conversationExcerpt(data);
+  assert.match(all, /we are three people, budget 900 euro/);
+  assert.match(all, /assistant: Three of you, 300 each works\./);
+  assert.doesNotMatch(all, /\[context\]|Profile and meals/);
+
+  const earlier = conversationExcerpt(data, 3_000, true);
+  assert.match(earlier, /we are three people/);
+  assert.doesNotMatch(earlier, /what about trains|draft being checked/);
+});
+
 test("replaceFinishReply updates the last finish payload", () => {
   const data = {
     version: 3,

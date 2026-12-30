@@ -78,41 +78,76 @@ export async function rewriteSessionFinishReply(
 export const chatSessionKey = (tenantId: string): string =>
   `agent-session:${JSON.stringify([tenantId, "default", tenantId])}`;
 
-const messageText = (content: unknown): string => {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((block) => {
-      if (!block || typeof block !== "object") return "";
-      const b = block as { type?: string; text?: string };
-      return b.type === "text" && typeof b.text === "string" ? b.text : "";
-    })
-    .filter(Boolean)
-    .join("\n");
+const CONTEXT_BLOCK_RE = /\[context\][\s\S]*?\[\/context\]\s*/g;
+
+/**
+ * What was actually said in one message. User prompts start with a
+ * per-turn [context] block (date, profile, meals); that is dropped so the
+ * user's own words survive the length cap. Sezar's replies live in the
+ * `finish` tool call, not in text blocks.
+ */
+const messageText = (role: string, content: unknown): string => {
+  const parts: string[] = [];
+  if (typeof content === "string") parts.push(content);
+  else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const b = block as { type?: string; text?: unknown; name?: string; arguments?: { reply?: unknown } };
+      if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+      else if (b.type === "toolCall" && b.name === "finish" && typeof b.arguments?.reply === "string") {
+        parts.push(b.arguments.reply);
+      }
+    }
+  }
+  const text = parts.join("\n");
+  return role === "user" ? text.replace(CONTEXT_BLOCK_RE, "") : text;
 };
 
-/** Last few user/assistant texts, for grounding a post-draft check. */
-export function conversationExcerpt(data: SessionData | null | undefined, maxChars = 3_000): string {
+/**
+ * Last few user/assistant messages, for grounding a post-draft check.
+ * With `skipLatestTurn`, the newest user message and everything after it
+ * (the turn being checked, which the verifier already gets on its own) is left out.
+ */
+export function conversationExcerpt(
+  data: SessionData | null | undefined,
+  maxChars = 3_000,
+  skipLatestTurn = false,
+): string {
   const entries = Array.isArray(data?.entries) ? data.entries : [];
-  const lines: string[] = [];
+  const lines: { role: string; text: string }[] = [];
   for (const entry of entries) {
     const e = entry as { type?: string; message?: { role?: string; content?: unknown } };
     if (e.type !== "message") continue;
     const role = e.message?.role;
     if (role !== "user" && role !== "assistant") continue;
-    const text = messageText(e.message?.content).trim();
+    const text = messageText(role, e.message?.content).trim();
     if (!text) continue;
-    lines.push(`${role}: ${text.slice(0, 800)}`);
+    lines.push({ role, text });
   }
-  return lines.slice(-8).join("\n").slice(-maxChars);
+  if (skipLatestTurn) {
+    let lastUser = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i]!.role === "user") {
+        lastUser = i;
+        break;
+      }
+    }
+    if (lastUser >= 0) lines.length = lastUser;
+  }
+  return lines
+    .slice(-8)
+    .map((l) => `${l.role}: ${l.text.slice(0, 800)}`)
+    .join("\n")
+    .slice(-maxChars);
 }
 
+/** Turns before the one just answered. Call after `session.prompt` has saved it. */
 export async function recentConversation(
   tenantId: string,
   store: SessionStore = redisSessionStore,
 ): Promise<string> {
   try {
-    return conversationExcerpt(await store.load(chatSessionKey(tenantId)));
+    return conversationExcerpt(await store.load(chatSessionKey(tenantId)), 3_000, true);
   } catch {
     return "";
   }
